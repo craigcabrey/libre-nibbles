@@ -1,110 +1,261 @@
 #!/bin/sh
-# /ext/etc/wifi_watchdog.sh — keep driver, Wi-Fi, SSH, camera, and libre-nibbles healthy
+# /ext/etc/wifi_watchdog.sh — hybrid boot supervisor for Oneisall PF11
 
-SEPCAM_LOG="/tmp/sepcamera.log"
-CFG="/ext/etc/libre-nibbles/config.toml"
-AP_SENTINEL="/tmp/libre-nibbles.ap_mode"
-WPA_CONF="/ext/etc/wpa_supplicant.conf"
-UDHCPC_SCRIPT="/etc/init.d/udhcpc.script"
-CHECK_INTERVAL=60
+export LD_LIBRARY_PATH=/sgsys/lib:/sgsys/custom/lib:$LD_LIBRARY_PATH
+export PATH=/sgsys/bin:/sgusr/bin:/sgsys/custom/bin:/sbin:/usr/sbin:/bin:/usr/bin
 
-ensure_sepcam_log() {
-    if [ ! -L "$SEPCAM_LOG" ]; then
-        rm -f "$SEPCAM_LOG"
-        ln -sf /dev/null "$SEPCAM_LOG"
-    fi
+LOG=/tmp/ext_watchdog.log
+CONF=/ext/etc/wpa_supplicant.conf
+PIDFILE=/tmp/wifi_watchdog.pid
+INTERVAL=15
+AP_SENTINEL=/tmp/libre-nibbles.ap_mode
+SEPCAM_LOG=/tmp/sepcamera.log
+FLASH_BIN=/fm/usr/bin/libre-nibbles
+SD_BIN=/mnt/s0/libre-nibbles
+SD_RUN=/tmp/libre-nibbles
+SD_BAD_FILE=/tmp/libre-nibbles.sd_bad
+SOURCE_FILE=/tmp/libre-nibbles.source
+CFG=/ext/etc/libre-nibbles/config.toml
+
+HEALTH_FAILS=0
+ACTIVE_SD_HASH=""
+
+log() {
+    echo "[$(date)] $*" >> "$LOG"
 }
+
+if [ -f "$PIDFILE" ]; then
+    OLD_PID="$(cat "$PIDFILE" 2>/dev/null)"
+    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && [ -d "/proc/$OLD_PID" ]; then
+        exit 0
+    fi
+fi
+echo $$ > "$PIDFILE"
+trap 'rm -f "$PIDFILE"' EXIT INT TERM
 
 ensure_driver() {
     if [ ! -d /sys/class/net/wlan0 ]; then
-        logger -t wifi_watchdog "wlan0 missing; attempting driver load" 2>/dev/null || true
-        if [ -f /etc/init.d/S30wifi ]; then
-            /etc/init.d/S30wifi start >/dev/null 2>&1 || true
-        fi
+        log "wlan0 missing; loading wifi driver"
+        (cd / && /sgsys/custom/bin/wifi_power.sh on >> "$LOG" 2>&1) || true
+        sleep 1
+        insmod /sgsys/custom/ko/aic_load_fw.ko aicwf_dbg_level=1 >> "$LOG" 2>&1 || true
+        insmod /sgsys/custom/ko/aic8800_fdrv.ko aicwf_dbg_level=1 >> "$LOG" 2>&1 || true
+        i=0
+        while [ "$i" -lt 20 ]; do
+            [ -d /sys/class/net/wlan0 ] && return 0
+            sleep 1
+            i=$((i + 1))
+        done
+        log "ERROR: wlan0 did not appear after 20s"
     fi
 }
 
 ensure_wifi() {
-    # Skip STA watchdog while libre-nibbles is alive in Rescue AP mode.
     if [ -f "$AP_SENTINEL" ]; then
         if pidof libre-nibbles >/dev/null 2>&1; then
             return 0
         fi
-        # Clean up stale sentinel left behind by a dead daemon.
-        logger -t wifi_watchdog "removing stale AP sentinel (libre-nibbles not running)" 2>/dev/null || true
+        log "removing stale AP sentinel (libre-nibbles not running)"
         rm -f "$AP_SENTINEL"
         killall hostapd udhcpd 2>/dev/null || true
+        ifconfig wlan0 0.0.0.0 >/dev/null 2>&1 || true
     fi
 
-    if [ ! -d /sys/class/net/wlan0 ]; then
+    if pidof hostapd >/dev/null 2>&1; then
+        log "stopping leftover hostapd/udhcpd"
+        killall hostapd udhcpd 2>/dev/null || true
+        ifconfig wlan0 0.0.0.0 >/dev/null 2>&1 || true
+        sleep 1
+    fi
+
+    ifconfig wlan0 up >/dev/null 2>&1 || true
+    mkdir -p /var/run/wpa_supplicant
+
+    if [ ! -f "$CONF" ]; then
         return 0
     fi
 
-    ifconfig wlan0 up 2>/dev/null || true
+    if ! pidof wpa_supplicant >/dev/null 2>&1; then
+        log "starting wpa_supplicant"
+        wpa_supplicant -B -i wlan0 -c "$CONF" -D nl80211 >> "$LOG" 2>&1 || true
+        sleep 4
+    fi
 
-    # Ensure wpa_supplicant is running when a config exists.
-    if [ -f "$WPA_CONF" ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
-        logger -t wifi_watchdog "restarting wpa_supplicant" 2>/dev/null || true
-        wpa_supplicant -B -i wlan0 -c "$WPA_CONF" >/dev/null 2>&1 || true
-        sleep 2
-        if [ -x "$UDHCPC_SCRIPT" ]; then
-            udhcpc -i wlan0 -s "$UDHCPC_SCRIPT" -n -q -T 3 -t 3 >/dev/null 2>&1 || true
+    STATE="$(wpa_cli -i wlan0 status 2>/dev/null | grep "^wpa_state=" | cut -d= -f2)"
+    if [ "$STATE" != "COMPLETED" ]; then
+        log "wpa_state=$STATE, reconnecting"
+        wpa_cli -i wlan0 reconnect >/dev/null 2>&1 || {
+            killall wpa_supplicant 2>/dev/null || true
+            sleep 1
+            wpa_supplicant -B -i wlan0 -c "$CONF" -D nl80211 >> "$LOG" 2>&1 || true
+        }
+        sleep 4
+    fi
+
+    IP="$(ifconfig wlan0 2>/dev/null | awk "/inet addr:/{print \$2}" | cut -d: -f2)"
+    if [ -z "$IP" ] || [ "$IP" = "192.168.176.1" ]; then
+        STATE="$(wpa_cli -i wlan0 status 2>/dev/null | grep "^wpa_state=" | cut -d= -f2)"
+        if [ "$STATE" = "COMPLETED" ]; then
+            log "no valid IP on wlan0 (ip=$IP), running udhcpc"
+            killall udhcpc 2>/dev/null || true
+            udhcpc -i wlan0 -s /etc/init.d/udhcpc.script -n -q -T 3 -t 3 >> "$LOG" 2>&1 || true
         fi
-        return 0
-    fi
-
-    # Check Wi-Fi gateway reachability (does not rely on WAN egress).
-    GW="$(route -n 2>/dev/null | awk '/^0\.0\.0\.0/ {print $2; exit}')"
-    if [ -n "$GW" ] && ! ping -c 1 -W 3 "$GW" >/dev/null 2>&1; then
-        logger -t wifi_watchdog "gateway $GW unreachable; checking wlan0" 2>/dev/null || true
-        ifconfig wlan0 up 2>/dev/null || true
     fi
 }
 
 ensure_ssh() {
-    if ! pidof dropbear >/dev/null 2>&1; then
-        if [ -x /sgsys/custom/bin/dropbear ]; then
-            /sgsys/custom/bin/dropbear -R >/dev/null 2>&1 || true
-        elif command -v dropbear >/dev/null 2>&1; then
-            dropbear -R >/dev/null 2>&1 || true
+    if [ -x /ext/etc/dropbear ] && [ -f /ext/etc/dropbear_ecdsa_host_key ] && [ -f /ext/etc/authorized_keys ]; then
+        if ! netstat -lnt 2>/dev/null | grep -q ":2222 "; then
+            log "starting dropbear on 22 and 2222"
+            killall dropbear 2>/dev/null || true
+            /ext/etc/dropbear -s -g -p 22 -p 2222 -r /ext/etc/dropbear_ecdsa_host_key -D /ext/etc >> "$LOG" 2>&1 || true
         fi
     fi
 }
 
 ensure_camera() {
-    ensure_sepcam_log
+    if [ ! -L "$SEPCAM_LOG" ]; then
+        rm -f "$SEPCAM_LOG"
+        ln -sf /dev/null "$SEPCAM_LOG"
+    fi
+
+    if ! lsmod 2>/dev/null | grep -q '^mi_sensor'; then
+        if [ -x /sgsys/modules/5.10.117/init.sh ]; then
+            log "loading sensor modules via init.sh"
+            /sgsys/modules/5.10.117/init.sh >> "$LOG" 2>&1 || true
+        fi
+    fi
+
+    if ! pidof cmd_serverd >/dev/null 2>&1; then
+        if command -v cmd_serverd >/dev/null 2>&1; then
+            log "starting cmd_serverd"
+            cmd_serverd </dev/null >/dev/null 2>&1 &
+            sleep 1
+        fi
+    fi
+
     if ! pidof sepcamera >/dev/null 2>&1; then
         if command -v sepcamera >/dev/null 2>&1; then
-            sepcamera >/dev/null 2>&1 &
-        elif [ -x /fm/bin/sepcamera ]; then
-            /fm/bin/sepcamera >/dev/null 2>&1 &
+            log "starting sepcamera"
+            sepcamera </dev/null >/dev/null 2>&1 &
+        elif [ -x /fm/usr/bin/sepcamera ]; then
+            log "starting /fm/usr/bin/sepcamera"
+            /fm/usr/bin/sepcamera </dev/null >/dev/null 2>&1 &
         fi
+    fi
+}
+
+is_sd_hash_bad() {
+    [ -f "$SD_BAD_FILE" ] && grep -q "^${1}$" "$SD_BAD_FILE" 2>/dev/null
+}
+
+health_probe() {
+    if [ -x "$FLASH_BIN" ]; then
+        "$FLASH_BIN" --health-check --port 80 --timeout "$1" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+start_daemon() {
+    if [ -s "$SD_BIN" ]; then
+        SD_HASH="$(md5sum "$SD_BIN" 2>/dev/null | awk '{print $1}')"
+        if [ -n "$SD_HASH" ] && ! is_sd_hash_bad "$SD_HASH"; then
+            log "trying SD build ($SD_HASH)"
+            rm -f "$SD_RUN"
+            cp "$SD_BIN" "$SD_RUN"
+            chmod 755 "$SD_RUN"
+            echo sd > "$SOURCE_FILE"
+            "$SD_RUN" --config "$CFG" </dev/null >/tmp/libre-nibbles.log 2>&1 &
+            PID=$!
+
+            tries=0
+            while [ "$tries" -lt 10 ]; do
+                if [ ! -d "/proc/$PID" ]; then
+                    break
+                fi
+                if health_probe 2; then
+                    log "SD build healthy ($SD_HASH)"
+                    HEALTH_FAILS=0
+                    ACTIVE_SD_HASH="$SD_HASH"
+                    return 0
+                fi
+                sleep 2
+                tries=$((tries + 1))
+            done
+
+            log "quarantining SD build ($SD_HASH); falling back to flash"
+            kill "$PID" 2>/dev/null || true
+            sleep 1
+            kill -9 "$PID" 2>/dev/null || true
+            rm -f "$SD_RUN"
+            echo "$SD_HASH" >> "$SD_BAD_FILE"
+            ACTIVE_SD_HASH=""
+        fi
+    fi
+
+    if [ -x "$FLASH_BIN" ]; then
+        log "starting flash fallback binary"
+        echo flash > "$SOURCE_FILE"
+        "$FLASH_BIN" --config "$CFG" </dev/null >/tmp/libre-nibbles.log 2>&1 &
+        HEALTH_FAILS=0
+        ACTIVE_SD_HASH=""
+    else
+        log "ERROR: no runnable libre-nibbles binary found"
     fi
 }
 
 ensure_daemon() {
     if ! pidof libre-nibbles >/dev/null 2>&1; then
-        BIN=""
-        if [ -x /tmp/libre-nibbles ]; then
-            BIN="/tmp/libre-nibbles"
-        elif [ -f /mnt/s0/libre-nibbles ]; then
-            cp /mnt/s0/libre-nibbles /tmp/libre-nibbles
-            chmod +x /tmp/libre-nibbles
-            BIN="/tmp/libre-nibbles"
-        elif [ -x /fm/bin/libre-nibbles ]; then
-            BIN="/fm/bin/libre-nibbles"
-        fi
-        if [ -n "$BIN" ]; then
-            "$BIN" --config "$CFG" >/tmp/libre-nibbles.log 2>&1 &
+        start_daemon
+        return 0
+    fi
+
+    if [ -x "$FLASH_BIN" ]; then
+        if health_probe 3; then
+            HEALTH_FAILS=0
+        else
+            HEALTH_FAILS=$((HEALTH_FAILS + 1))
+            log "libre-nibbles health check failed ($HEALTH_FAILS/3)"
+            if [ "$HEALTH_FAILS" -ge 3 ]; then
+                log "restarting unresponsive libre-nibbles"
+                killall libre-nibbles 2>/dev/null || true
+                sleep 1
+                killall -9 libre-nibbles 2>/dev/null || true
+                if [ "$(cat "$SOURCE_FILE" 2>/dev/null)" = "sd" ] && [ -n "$ACTIVE_SD_HASH" ]; then
+                    log "quarantining SD build ($ACTIVE_SD_HASH) after runtime health failures"
+                    echo "$ACTIVE_SD_HASH" >> "$SD_BAD_FILE"
+                    rm -f "$SD_RUN"
+                    ACTIVE_SD_HASH=""
+                fi
+                HEALTH_FAILS=0
+                start_daemon
+            fi
         fi
     fi
 }
 
+# Wait briefly on boot for SD card mount so SD candidate is seen on first launch.
+if [ -b /dev/mmcblk0p1 ] || [ -b /dev/mmcblk0 ]; then
+    wait_i=0
+    while [ "$wait_i" -lt 6 ]; do
+        if grep -q " /mnt/s0 " /proc/mounts 2>/dev/null; then
+            break
+        fi
+        sleep 1
+        wait_i=$((wait_i + 1))
+    done
+fi
+
+log "wifi_watchdog started (pid=$$, interval=${INTERVAL}s)"
+
 while true; do
     ensure_driver
-    ensure_wifi
+    if [ -d /sys/class/net/wlan0 ]; then
+        ensure_wifi
+    fi
     ensure_ssh
     ensure_camera
     ensure_daemon
-    sleep "$CHECK_INTERVAL"
+    sleep "$INTERVAL"
 done

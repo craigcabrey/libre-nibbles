@@ -203,17 +203,28 @@ pub struct McuSupervisor<T: McuTransport> {
     shared: SharedState,
     rx: mpsc::Receiver<McuCommand>,
     startup_done: bool,
+    desired_meal_plan: Option<Vec<u8>>,
     pending_meal_plan_echo: Option<Vec<u8>>,
     wifi: Option<WifiHandle>,
 }
 
 impl<T: McuTransport> McuSupervisor<T> {
     pub fn new(transport: T, shared: SharedState, rx: mpsc::Receiver<McuCommand>) -> Self {
+        let desired_meal_plan = shared.state.try_read().ok().and_then(|st| {
+            st.meal_plan_raw_hex.as_deref().and_then(|hex| {
+                if hex.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    mcu_dp::decode_hex(hex)
+                }
+            })
+        });
         Self {
             transport,
             shared,
             rx,
             startup_done: false,
+            desired_meal_plan,
             pending_meal_plan_echo: None,
             wifi: None,
         }
@@ -391,22 +402,31 @@ impl<T: McuTransport> McuSupervisor<T> {
     }
 
     async fn write_meal_plan(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        let hex = mcu_dp::encode_hex(&bytes);
-        let dp = DpEntry::raw(DP_MEAL_PLAN, bytes.clone());
-        let frame = Frame::new(Command::DpCommand, dp.encode());
-        self.transport.send_frame(&frame).await?;
+        let hex = if bytes.is_empty() {
+            String::new()
+        } else {
+            mcu_dp::encode_hex(&bytes)
+        };
+        let slots = mcu_dp::decode_meal_plan(&bytes).unwrap_or_default();
+        self.desired_meal_plan = Some(bytes.clone());
         self.pending_meal_plan_echo = Some(bytes.clone());
         {
             let mut st = self.shared.state.write().await;
             st.meal_plan_raw_hex = Some(hex);
             st.meal_plan_verified = false;
-            st.meal_plan_slots = mcu_dp::decode_meal_plan(&bytes).unwrap_or_default();
+            st.meal_plan_slots = slots;
         }
-        let _ = self.shared.persist().await;
-        // Request immediate status readback to verify MCU echo.
-        let _ = self.transport.send_frame(&Frame::dp_query_all()).await;
+        if let Err(e) = self.shared.persist().await {
+            warn!(error = %e, "failed to persist desired meal plan");
+        }
         self.shared.emit(StateEvent::ScheduleUpdated);
         self.shared.emit(StateEvent::StateUpdated);
+
+        let dp = DpEntry::raw(DP_MEAL_PLAN, bytes);
+        let frame = Frame::new(Command::DpCommand, dp.encode());
+        self.transport.send_frame(&frame).await?;
+        // Request immediate status readback to verify MCU echo.
+        let _ = self.transport.send_frame(&Frame::dp_query_all()).await;
         Ok(())
     }
 
@@ -472,6 +492,8 @@ impl<T: McuTransport> McuSupervisor<T> {
         let mut emit_schedule = false;
         let mut emit_fault: Option<(u8, bool)> = None;
         let mut emit_feed_report: Option<u8> = None;
+        let mut persist_adopted = false;
+        let mut repush_desired: Option<Vec<u8>> = None;
 
         {
             let mut st = self.shared.state.write().await;
@@ -492,27 +514,41 @@ impl<T: McuTransport> McuSupervisor<T> {
 
                 match dp.id {
                     DP_MEAL_PLAN => {
-                        let is_empty_clear_echo = dp.value == [0x00]
-                            && matches!(self.pending_meal_plan_echo.as_deref(), Some(&[]));
-                        let verified = match self.pending_meal_plan_echo.as_ref() {
-                            Some(_) if is_empty_clear_echo => {
-                                self.pending_meal_plan_echo = None;
-                                true
-                            }
-                            Some(expected) if expected == &dp.value => {
-                                self.pending_meal_plan_echo = None;
-                                true
-                            }
-                            Some(_) => false,
-                            None => true,
-                        };
-                        st.meal_plan_raw_hex = Some(hex);
-                        st.meal_plan_verified = verified;
-                        st.meal_plan_slots = if is_empty_clear_echo {
+                        let mcu_bytes = if dp.value == [0x00] {
                             Vec::new()
                         } else {
-                            mcu_dp::decode_meal_plan(&dp.value).unwrap_or_default()
+                            dp.value.clone()
                         };
+                        if let Some(ref desired) = self.desired_meal_plan {
+                            if mcu_bytes == *desired {
+                                st.meal_plan_verified = true;
+                                self.pending_meal_plan_echo = None;
+                                st.meal_plan_raw_hex = Some(if desired.is_empty() {
+                                    String::new()
+                                } else {
+                                    mcu_dp::encode_hex(desired)
+                                });
+                                st.meal_plan_slots =
+                                    mcu_dp::decode_meal_plan(desired).unwrap_or_default();
+                            } else {
+                                // Do NOT overwrite persisted schedule; re-push desired plan.
+                                st.meal_plan_verified = false;
+                                warn!("MCU meal plan mismatch; re-pushing persisted schedule");
+                                self.pending_meal_plan_echo = Some(desired.clone());
+                                repush_desired = Some(desired.clone());
+                            }
+                        } else if !mcu_bytes.is_empty() {
+                            self.desired_meal_plan = Some(mcu_bytes.clone());
+                            st.meal_plan_raw_hex = Some(mcu_dp::encode_hex(&mcu_bytes));
+                            st.meal_plan_slots =
+                                mcu_dp::decode_meal_plan(&mcu_bytes).unwrap_or_default();
+                            st.meal_plan_verified = true;
+                            persist_adopted = true;
+                        } else {
+                            st.meal_plan_raw_hex = None;
+                            st.meal_plan_slots = Vec::new();
+                            st.meal_plan_verified = true;
+                        }
                         emit_schedule = true;
                     }
                     DP_FEED_STATE => {
@@ -549,6 +585,23 @@ impl<T: McuTransport> McuSupervisor<T> {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        if persist_adopted {
+            if let Err(e) = self.shared.persist().await {
+                warn!(error = %e, "failed to persist adopted MCU meal plan");
+            }
+        }
+        if let Some(desired) = repush_desired {
+            let dp = DpEntry::raw(DP_MEAL_PLAN, desired);
+            let frame = Frame::new(Command::DpCommand, dp.encode());
+            if let Err(e) = self.transport.send_frame(&frame).await {
+                warn!(error = %e, "failed to re-push persisted meal plan to MCU");
+                self.startup_done = false;
+                self.set_connected(false).await;
+            } else {
+                let _ = self.transport.send_frame(&Frame::dp_query_all()).await;
             }
         }
 
@@ -622,6 +675,19 @@ impl<T: McuTransport> McuSupervisor<T> {
                         warn!(error = %e, "MCU heartbeat send failed");
                         self.startup_done = false;
                         self.set_connected(false).await;
+                    } else if let Some(desired) = self.desired_meal_plan.clone() {
+                        if !self.shared.state.read().await.meal_plan_verified {
+                            info!("re-pushing unverified persisted meal plan on heartbeat tick");
+                            let dp = DpEntry::raw(DP_MEAL_PLAN, desired);
+                            let frame = Frame::new(Command::DpCommand, dp.encode());
+                            if let Err(e) = self.transport.send_frame(&frame).await {
+                                warn!(error = %e, "failed to re-push meal plan on heartbeat");
+                                self.startup_done = false;
+                                self.set_connected(false).await;
+                            } else {
+                                let _ = self.transport.send_frame(&Frame::dp_query_all()).await;
+                            }
+                        }
                     }
                 }
                 _ = time_tick.tick() => {
@@ -798,7 +864,11 @@ mod tests {
             let st = shared.state.read().await;
             assert!(st.meal_plan_verified);
             assert!(st.meal_plan_slots.is_empty());
+            assert_eq!(st.meal_plan_raw_hex.as_deref(), Some(""));
         }
+        // Verify explicit clear persisted Some("").
+        let persisted = PersistedState::load(std::path::Path::new(&cfg.state_path), &cfg);
+        assert_eq!(persisted.meal_plan_raw_hex.as_deref(), Some(""));
 
         // Writing a non-empty slot then receiving [0x00] must NOT mark verified.
         handle
@@ -822,5 +892,106 @@ mod tests {
         drop(in_tx);
         let _ = task.await;
         let _ = std::fs::remove_file(&cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn persisted_meal_plan_survives_empty_mcu_report_and_reconciles() {
+        let state_path = std::env::temp_dir().join(format!(
+            "libre_nibbles_mcu_reconcile_test_{}.json",
+            std::process::id()
+        ));
+        let slot = MealSlot {
+            days_mask: mcu_dp::DAY_MON,
+            hour: 7,
+            minute: 30,
+            portions: 2,
+            enabled: true,
+        };
+        let desired_bytes = mcu_dp::encode_meal_plan(&[slot]);
+        let desired_hex = mcu_dp::encode_hex(&desired_bytes);
+
+        let cfg = Config {
+            state_path: state_path.display().to_string(),
+            ..Default::default()
+        };
+        let mut persisted = PersistedState::from_config(&cfg);
+        persisted.meal_plan_raw_hex = Some(desired_hex.clone());
+        persisted.save_atomic(&state_path).unwrap();
+
+        let shared = SharedState::new(Arc::new(cfg.clone()), &persisted, LogRing::new());
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mock = MockTransport {
+            sent: sent.clone(),
+            incoming: in_rx,
+        };
+        let handle = CommandHandle::new(cmd_tx);
+        let sup = McuSupervisor::new(mock, shared.clone(), cmd_rx);
+        let task = tokio::spawn(sup.run());
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        sent.lock().unwrap().clear();
+
+        // MCU reports empty DP 0x01 = [0x00] (e.g. after power loss).
+        let empty_dp = DpEntry::raw(DP_MEAL_PLAN, vec![0x00]);
+        in_tx
+            .send(Frame::new(Command::DpStatus, empty_dp.encode()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        {
+            let st = shared.state.read().await;
+            assert_eq!(st.meal_plan_raw_hex.as_deref(), Some(desired_hex.as_str()));
+            assert_eq!(st.meal_plan_slots, vec![slot]);
+            assert!(!st.meal_plan_verified);
+        }
+        let expected_dp_payload = DpEntry::raw(DP_MEAL_PLAN, desired_bytes.clone()).encode();
+        {
+            let frames = sent.lock().unwrap();
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f.cmd == Command::DpCommand && f.payload == expected_dp_payload),
+                "expected DP 0x01 re-push frame after MCU mismatch"
+            );
+        }
+
+        // Subsequent matching echo marks verified.
+        let matching_dp = DpEntry::raw(DP_MEAL_PLAN, desired_bytes);
+        in_tx
+            .send(Frame::new(Command::DpStatus, matching_dp.encode()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let st = shared.state.read().await;
+            assert!(st.meal_plan_verified);
+            assert_eq!(st.meal_plan_raw_hex.as_deref(), Some(desired_hex.as_str()));
+            assert_eq!(st.meal_plan_slots, vec![slot]);
+        }
+
+        let disk = PersistedState::load(&state_path, &cfg);
+        assert_eq!(
+            disk.meal_plan_raw_hex.as_deref(),
+            Some(desired_hex.as_str())
+        );
+
+        drop(handle);
+        drop(in_tx);
+        let _ = task.await;
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn from_config_and_persisted_preserves_explicit_empty_meal_plan() {
+        let cfg = Config::default();
+        let mut persisted = PersistedState::from_config(&cfg);
+        persisted.meal_plan_raw_hex = Some(String::new());
+        let tz = crate::ntp::PosixTz::default();
+        let st = crate::state::FeederState::from_config_and_persisted(&cfg, &persisted, &tz);
+        assert_eq!(st.meal_plan_raw_hex.as_deref(), Some(""));
+        assert!(st.meal_plan_slots.is_empty());
     }
 }

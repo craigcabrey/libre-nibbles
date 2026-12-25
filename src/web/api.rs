@@ -74,6 +74,8 @@ pub async fn get_health(State(ctx): State<AppContext>) -> Response {
         Json(json!({
             "healthy": healthy,
             "status": status,
+            "binary_source": st.binary_source,
+            "sd_fallback_active": st.sd_fallback_active,
             "checks": {
                 "mcu_connected": st.mcu_connected,
                 "mcu_heartbeat_age_secs": mcu_heartbeat_age_secs,
@@ -85,6 +87,7 @@ pub async fn get_health(State(ctx): State<AppContext>) -> Response {
                 "fault_active": st.fault_active,
                 "low_food": st.low_food,
                 "food_jam": st.food_jam,
+                "schedule_verified": st.meal_plan_verified,
             },
             "faults": st.faults,
             "fault_bitmap": format!("0x{:02x}", st.fault_bitmap),

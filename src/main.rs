@@ -8,6 +8,8 @@ mod sysinfo;
 mod web;
 mod wifi;
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,15 +35,47 @@ fn touch_time_sync_flag() {
 struct CliArgs {
     config_path: PathBuf,
     show_version: bool,
+    health_check: bool,
+    health_port: u16,
+    health_timeout_secs: u64,
+    health_strict: bool,
 }
 
 fn parse_args() -> CliArgs {
     let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
     let mut show_version = false;
+    let mut health_check = false;
+    let mut health_port = 80u16;
+    let mut health_timeout_secs = 3u64;
+    let mut health_strict = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-v" | "--version" => show_version = true,
+            "--health-check" => health_check = true,
+            "--strict" => health_strict = true,
+            "--port" => {
+                if let Some(p) = args.next() {
+                    health_port = p.parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid --port '{p}'");
+                        std::process::exit(2);
+                    });
+                } else {
+                    eprintln!("error: --port requires a port number");
+                    std::process::exit(2);
+                }
+            }
+            "--timeout" => {
+                if let Some(t) = args.next() {
+                    health_timeout_secs = t.parse().unwrap_or_else(|_| {
+                        eprintln!("error: invalid --timeout '{t}'");
+                        std::process::exit(2);
+                    });
+                } else {
+                    eprintln!("error: --timeout requires seconds");
+                    std::process::exit(2);
+                }
+            }
             "-c" | "--config" => {
                 if let Some(p) = args.next() {
                     config_path = PathBuf::from(p);
@@ -52,7 +86,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "libre-nibbles {}\nUsage: libre-nibbles [--config PATH] [--version]",
+                    "libre-nibbles {}\nUsage: libre-nibbles [--config PATH] [--version] [--health-check [--port PORT] [--timeout SECS] [--strict]]",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -66,7 +100,69 @@ fn parse_args() -> CliArgs {
     CliArgs {
         config_path,
         show_version,
+        health_check,
+        health_port,
+        health_timeout_secs,
+        health_strict,
     }
+}
+
+fn evaluate_health_response(raw_http: &str, strict: bool) -> Result<(), String> {
+    let (headers, body) = raw_http
+        .split_once("\r\n\r\n")
+        .or_else(|| raw_http.split_once("\n\n"))
+        .ok_or_else(|| "missing HTTP header/body separator".to_string())?;
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_string())?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?
+        .parse()
+        .map_err(|_| format!("invalid HTTP status code in: {status_line}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("invalid JSON body: {e}"))?;
+
+    if strict {
+        if status == 200 && json["healthy"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(format!(
+                "strict check failed (http={status}, healthy={})",
+                json["healthy"]
+            ))
+        }
+    } else if (status == 200 || status == 503)
+        && json["checks"]["mcu_connected"].as_bool() == Some(true)
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "supervisor check failed (http={status}, mcu_connected={})",
+            json["checks"]["mcu_connected"]
+        ))
+    }
+}
+
+fn run_health_check(port: u16, timeout_secs: u64, strict: bool) -> Result<(), String> {
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut buf = Vec::with_capacity(1024);
+    stream
+        .take(16 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read response: {e}"))?;
+    let raw = String::from_utf8_lossy(&buf);
+    evaluate_health_response(&raw, strict)
 }
 
 fn parse_max_level(level: &str) -> tracing::Level {
@@ -79,8 +175,7 @@ fn parse_max_level(level: &str) -> tracing::Level {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() {
     let cli = parse_args();
     if cli.show_version {
         println!(
@@ -91,7 +186,24 @@ async fn main() {
         );
         return;
     }
+    if cli.health_check {
+        match run_health_check(cli.health_port, cli.health_timeout_secs, cli.health_strict) {
+            Ok(()) => std::process::exit(0),
+            Err(msg) => {
+                eprintln!("health-check failed: {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
 
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(async_main(cli));
+}
+
+async fn async_main(cli: CliArgs) {
     let cfg = match Config::load(&cli.config_path) {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -129,16 +241,13 @@ async fn main() {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let mcu_handle = CommandHandle::new(cmd_tx);
 
-    // Boot-time SNTP sync (tries local gateway first, then IP-based fallbacks).
+    // Boot-time SNTP sync (fast retry on boot until first sync, then periodic).
     let ntp_shared = shared.clone();
     let ntp_mcu = mcu_handle.clone();
     tokio::spawn(async move {
         let servers = ntp_shared.config.effective_ntp_servers();
-        let mut interval = tokio::time::interval(Duration::from_secs(
-            ntp_shared.config.ntp_sync_interval_secs.max(60),
-        ));
+        let mut retry_secs = 5u64;
         loop {
-            interval.tick().await;
             match ntp::sync_any(&servers, ntp_shared.config.ntp_port).await {
                 Ok((server, ts)) => {
                     info!(server = %server, unix_secs = ts, "SNTP sync complete");
@@ -152,8 +261,30 @@ async fn main() {
                     if let Err(e) = ntp_mcu.sync_time_now().await {
                         warn!(error = %e, "failed to push synced time to MCU");
                     }
+                    retry_secs = 5;
+                    tokio::time::sleep(Duration::from_secs(
+                        ntp_shared.config.ntp_sync_interval_secs.max(60),
+                    ))
+                    .await;
                 }
-                Err(e) => warn!(error = %e, "SNTP sync failed"),
+                Err(e) => {
+                    let not_synced = ntp_shared.state.read().await.ntp_last_sync_unix.is_none();
+                    if not_synced {
+                        warn!(error = %e, retry_secs, "SNTP sync failed; retrying soon");
+                        tokio::time::sleep(Duration::from_secs(retry_secs)).await;
+                        retry_secs = match retry_secs {
+                            5 => 10,
+                            10 => 15,
+                            _ => 30,
+                        };
+                    } else {
+                        warn!(error = %e, "SNTP sync failed");
+                        tokio::time::sleep(Duration::from_secs(
+                            ntp_shared.config.ntp_sync_interval_secs.max(60),
+                        ))
+                        .await;
+                    }
+                }
             }
         }
     });
@@ -225,5 +356,42 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_health_response;
+
+    #[test]
+    fn health_response_200_healthy_passes_both() {
+        let resp = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"healthy\":true,\"checks\":{\"mcu_connected\":true}}";
+        assert!(evaluate_health_response(resp, false).is_ok());
+        assert!(evaluate_health_response(resp, true).is_ok());
+    }
+
+    #[test]
+    fn health_response_503_mcu_connected_only_passes_non_strict() {
+        let resp = "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"healthy\":false,\"checks\":{\"mcu_connected\":true}}";
+        assert!(evaluate_health_response(resp, false).is_ok());
+        assert!(evaluate_health_response(resp, true).is_err());
+    }
+
+    #[test]
+    fn health_response_503_mcu_disconnected_fails_both() {
+        let resp = "HTTP/1.0 503 Service Unavailable\n\n{\"healthy\":false,\"checks\":{\"mcu_connected\":false}}";
+        assert!(evaluate_health_response(resp, false).is_err());
+        assert!(evaluate_health_response(resp, true).is_err());
+    }
+
+    #[test]
+    fn health_response_non_200_503_and_malformed_json_fail() {
+        let bad_status = "HTTP/1.0 500 Internal Server Error\r\n\r\n{\"healthy\":true,\"checks\":{\"mcu_connected\":true}}";
+        assert!(evaluate_health_response(bad_status, false).is_err());
+        assert!(evaluate_health_response(bad_status, true).is_err());
+
+        let bad_json = "HTTP/1.0 200 OK\r\n\r\n{not-json";
+        assert!(evaluate_health_response(bad_json, false).is_err());
+        assert!(evaluate_health_response(bad_json, true).is_err());
     }
 }

@@ -232,6 +232,8 @@ pub struct FeederState {
     pub firmware_version: String,
     pub build_sha: String,
     pub build_timestamp: String,
+    pub binary_source: String,
+    pub sd_fallback_active: bool,
     pub mcu_connected: bool,
     pub mcu_product_info: Option<String>,
     pub mcu_last_rx_unix: Option<u64>,
@@ -307,6 +309,8 @@ impl FeederState {
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             build_sha: env!("BUILD_GIT_SHA").to_string(),
             build_timestamp: env!("BUILD_TIMESTAMP").to_string(),
+            binary_source: sysinfo::read_binary_source(),
+            sd_fallback_active: sysinfo::read_sd_fallback_active(),
             mcu_connected: false,
             mcu_product_info: None,
             mcu_last_rx_unix: None,
@@ -400,6 +404,8 @@ impl FeederState {
         let info = sysinfo::collect(rtsp_port);
         self.camera = CameraInfo::build(info.ip_address.as_deref(), rtsp_port, info.rtsp_online);
         self.sysinfo = info;
+        self.binary_source = sysinfo::read_binary_source();
+        self.sd_fallback_active = sysinfo::read_sd_fallback_active();
         let now_u = ntp::now_unix_secs();
         let local = tz.local_from_unix(now_u as i64);
         let key = local.date_key();

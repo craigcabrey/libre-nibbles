@@ -89,6 +89,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
 <main>
   <section id="tab-overview" class="tab active">
     <div class="faultbox" id="faultBanner"></div>
+    <div class="warnbox" id="sdFallbackBanner" style="display:none">SD card build failed health check — running baked-in flash fallback</div>
     <div class="grid">
       <div class="card">
         <h2>Manual Feed</h2>
@@ -118,6 +119,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
         <div class="row"><span>Uptime</span><strong id="uptime">-</strong></div>
         <div class="row"><span>Available RAM</span><strong id="freeRam">-</strong></div>
         <div class="row"><span>Daemon RSS</span><strong id="rssKb">-</strong></div>
+        <div class="row"><span>Binary source</span><span class="badge" id="binSource">-</span></div>
       </div>
       <div class="card">
         <h2>Camera RTSP</h2>
@@ -334,6 +336,9 @@ function renderStatus(data){
   $('uptime').textContent=fmtUptime(s.sysinfo?.uptime_secs||0);
   $('freeRam').textContent=((s.sysinfo?.mem_available_kb||0)/1024).toFixed(1)+' MB';
   $('rssKb').textContent=s.sysinfo?.rss_kb!=null?(s.sysinfo.rss_kb/1024).toFixed(2)+' MB':'-';
+  const bs=s.binary_source||'unknown';
+  setBadge($('binSource'),bs==='sd'?'SD':(bs==='flash'?'Flash':bs),bs==='sd'?'ok':(bs==='flash'?'warn':''));
+  $('sdFallbackBanner').style.display=s.sd_fallback_active?'block':'none';
   $('rtspMain').value=s.camera?.main_url||'';
   $('rtspSub').value=s.camera?.sub_url||'';
   maxPortions=s.max_portions||12;

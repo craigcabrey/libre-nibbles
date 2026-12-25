@@ -158,6 +158,28 @@ pub fn detect_local_ip() -> Option<String> {
     }
 }
 
+pub const BINARY_SOURCE_PATH: &str = "/tmp/libre-nibbles.source";
+pub const SD_FALLBACK_FLAG_PATH: &str = "/tmp/libre-nibbles.sd_bad";
+
+pub fn read_binary_source() -> String {
+    fs::read_to_string(BINARY_SOURCE_PATH)
+        .ok()
+        .and_then(|s| parse_binary_source(&s))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub fn parse_binary_source(raw: &str) -> Option<String> {
+    match raw.trim() {
+        "sd" => Some("sd".to_string()),
+        "flash" => Some("flash".to_string()),
+        _ => None,
+    }
+}
+
+pub fn read_sd_fallback_active() -> bool {
+    std::path::Path::new(SD_FALLBACK_FLAG_PATH).exists()
+}
+
 pub fn probe_rtsp_tcp(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
@@ -183,5 +205,8 @@ mod tests {
         let wireless = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |\n wlan0: 0000   64.  -46.  -256  0 0 0 0 0 0\n";
         assert_eq!(parse_wifi_rssi(wireless), Some(-46));
         assert_eq!(device_id_from_mac("02:00:5e:aa:bb:cc"), "pf11_aabbcc");
+        assert_eq!(parse_binary_source("sd\n"), Some("sd".to_string()));
+        assert_eq!(parse_binary_source("flash"), Some("flash".to_string()));
+        assert_eq!(parse_binary_source("other"), None);
     }
 }
