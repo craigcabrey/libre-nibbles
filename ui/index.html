@@ -46,7 +46,7 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 .urlbox input{flex:1;font-family:var(--mono);font-size:12px}
 .warnbox{background:rgba(217,119,6,.12);border:1px solid var(--warn);color:var(--warn);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px}
 .faultbox{background:rgba(220,38,38,.12);border:1px solid var(--err);color:var(--err);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:12px;display:none;align-items:center;gap:6px;flex-wrap:wrap}
-.fault-chip{font-family:var(--mono);font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(220,38,38,.18);color:var(--err)}
+.fault-chip{font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(220,38,38,.18);color:var(--err)}
 .next-meal{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,.09);border:1px solid rgba(37,99,235,.22);font-size:12px;margin-top:8px}
 .meal-card{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px}
 .meal-card.off{opacity:.58}
@@ -84,7 +84,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
   <button data-tab="schedule">Schedule</button>
   <button data-tab="wifi">Wi-Fi</button>
   <button data-tab="history">History &amp; Logs</button>
-  <button data-tab="settings">Settings &amp; Raw DP</button>
+  <button data-tab="settings">Settings &amp; Diagnostics</button>
 </nav>
 <main>
   <section id="tab-overview" class="tab active">
@@ -107,19 +107,17 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
         <div class="row"><span>Today's portions</span><strong id="todayPortions">0</strong></div>
         <div class="row"><span>Last feed</span><strong id="lastFeed">-</strong></div>
         <div class="row"><span>Desiccant remaining</span><strong id="desiccantDays">-</strong></div>
-        <div class="row"><span>Fault bitmap</span><strong class="mono" id="faultBitmap">0x00</strong></div>
+        <div class="row"><span>Feeder health</span><span class="badges" id="feederHealth"><span class="badge ok">All clear</span></span></div>
         <div class="row"><span>Detection</span><span class="badges"><span class="badge" id="bMotion">Motion</span><span class="badge" id="bPet">Pet</span><span class="badge" id="bEating">Eating</span></span></div>
         <div class="row"><span>Last eating duration</span><strong id="lastEatingDur">-</strong></div>
         <div class="next-meal"><span>Next scheduled meal</span><strong id="nextMealOverview">No active meals</strong></div>
       </div>
       <div class="card">
-        <h2>System</h2>
-        <div class="row"><span>Local time</span><strong class="mono" id="localTime">-</strong></div>
-        <div class="row"><span>Wi-Fi RSSI</span><strong id="wifiRssi">-</strong></div>
+        <h2>Device Status</h2>
+        <div class="row"><span>Local time</span><strong id="localTime">-</strong></div>
+        <div class="row"><span>Wi-Fi signal</span><strong id="wifiSignal">-</strong></div>
         <div class="row"><span>Uptime</span><strong id="uptime">-</strong></div>
-        <div class="row"><span>Available RAM</span><strong id="freeRam">-</strong></div>
-        <div class="row"><span>Daemon RSS</span><strong id="rssKb">-</strong></div>
-        <div class="row"><span>Binary source</span><span class="badge" id="binSource">-</span></div>
+        <div class="row"><span>Firmware</span><span class="badge" id="binSource">-</span></div>
       </div>
       <div class="card">
         <h2>Camera RTSP</h2>
@@ -217,6 +215,16 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
       </div>
     </div>
     <div class="card">
+      <h2>Diagnostics</h2>
+      <div class="row"><span>Fault bitmap</span><strong class="mono" id="diagFaultBitmap">0x00 (none)</strong></div>
+      <div class="row"><span>Local time (ISO)</span><strong class="mono" id="diagLocalTime">-</strong></div>
+      <div class="row"><span>Wi-Fi RSSI</span><strong class="mono" id="diagWifiRssi">-</strong></div>
+      <div class="row"><span>Available RAM</span><strong id="diagFreeRam">-</strong></div>
+      <div class="row"><span>Daemon RSS</span><strong id="diagRssKb">-</strong></div>
+      <div class="row"><span>Binary source</span><strong class="mono" id="diagBinSource">-</strong></div>
+      <div class="row"><span>Health endpoint</span><a href="/health" target="_blank" class="mono">/health</a></div>
+    </div>
+    <div class="card">
       <h2>Observed MCU DPs</h2>
       <table>
         <thead><tr><th>DP</th><th>Type</th><th>Decoded</th><th>Hex</th></tr></thead>
@@ -244,6 +252,11 @@ const $=id=>document.getElementById(id);
 const DAY_BITS=[0x40,0x20,0x10,0x08,0x04,0x02,0x01];
 const DAY_L=['M','T','W','T','F','S','S'];
 const DAY_N=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+const FAULT_LABELS={food_jam:'Food jam',low_food:'Low food',food_empty:'Hopper empty',motor_or_battery_fault:'Motor / battery issue',lid_or_power_fault:'Lid / power issue'};
+function fmtFault(f){if(FAULT_LABELS[f])return FAULT_LABELS[f];const m=/^fault_bit_(\d+)$/.exec(f||'');if(m)return 'Fault bit '+m[1];const s=String(f||'').replace(/_/g,' ');return s?s[0].toUpperCase()+s.slice(1):'Unknown fault';}
+function fmtFeedState(s){const m={idle:'Idle',feeding:'Feeding…',done:'Done',fault:'Fault'};return m[s]||(s?(s[0].toUpperCase()+s.slice(1)):'Idle');}
+function fmtSignal(dbm){if(dbm==null)return '-';if(dbm>=-55)return 'Excellent';if(dbm>=-67)return 'Good';if(dbm>=-78)return 'Fair';return 'Weak';}
+function fmtLocalFriendly(iso){const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(iso||'');if(!m)return '-';return new Date(+m[1],+m[2]-1,+m[3],+m[4],+m[5]).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
 let meals=[];
 let maxPortions=12;
 let defaultPortions=1;
@@ -305,39 +318,50 @@ async function api(path,opts){
 
 function renderStatus(data){
   const s=data.status||data;
+  const faults=s.faults||[];
+  const friendlyFaults=faults.map(fmtFault);
   $('devName').textContent=s.device_name||'';
-  setBadge($('bMcu'),s.mcu_connected?'MCU online':'MCU offline',s.mcu_connected?'ok':'err');
-  setBadge($('bMqtt'),s.mqtt_connected?'MQTT online':'MQTT off',s.mqtt_connected?'ok':'');
-  setBadge($('bRtsp'),s.camera?.rtsp_online?'RTSP online':'RTSP down',s.camera?.rtsp_online?'ok':'warn');
-  setBadge($('bFood'),s.low_food?'Low food':(s.fault_active?'Fault':'Food OK'),s.low_food||s.fault_active?'err':'ok');
-  $('feedState').textContent=s.feed_state||'idle';
+  setBadge($('bMcu'),s.mcu_connected?'Feeder online':'Feeder offline',s.mcu_connected?'ok':'err');
+  setBadge($('bMqtt'),s.mqtt_connected?'MQTT connected':'MQTT off',s.mqtt_connected?'ok':'');
+  setBadge($('bRtsp'),s.camera?.rtsp_online?'Camera online':'Camera offline',s.camera?.rtsp_online?'ok':'warn');
+  setBadge($('bFood'),friendlyFaults.length?friendlyFaults[0]:(s.low_food?'Low food':(s.fault_active?'Attention needed':'Food OK')),s.low_food||s.fault_active?'err':'ok');
+  $('feedState').textContent=fmtFeedState(s.feed_state);
   const cd=data.cooldown_remaining_secs||0;
   $('cooldownText').textContent=cd>0?`Cooldown: ${cd}s remaining`:'Ready';
   $('todayPortions').textContent=s.today_portions??0;
   $('lastFeed').textContent=s.last_feed_portions?`${s.last_feed_portions} portion(s)`:'-';
-  $('desiccantDays').textContent=`${s.desiccant_days_remaining??'-'} / ${s.desiccant_interval_days??'-'} d`;
-  $('faultBitmap').textContent='0x'+(s.fault_bitmap||0).toString(16).padStart(2,'0');
-  const faults=s.faults||[];
+  const dd=s.desiccant_days_remaining;
+  $('desiccantDays').textContent=dd!=null?`${dd} day${dd===1?'':'s'} left`:'-';
+  const fh=$('feederHealth');
+  fh.innerHTML=friendlyFaults.length?friendlyFaults.map(f=>`<span class="badge err">${esc(f)}</span>`).join(''):'<span class="badge ok">All clear</span>';
   const fb=$('faultBanner');
-  if(faults.length){
-    fb.innerHTML='<strong>Active faults:</strong> '+faults.map(f=>`<span class="fault-chip">${esc(f)}</span>`).join(' ');
+  if(friendlyFaults.length){
+    fb.innerHTML='<strong>Attention needed:</strong> '+friendlyFaults.map(f=>`<span class="fault-chip">${esc(f)}</span>`).join(' ');
     fb.style.display='flex';
   }else{
     fb.style.display='none';
   }
+  const bm='0x'+(s.fault_bitmap||0).toString(16).padStart(2,'0');
+  $('diagFaultBitmap').textContent=faults.length?`${bm} (${faults.join(', ')})`:`${bm} (none)`;
   const det=s.detection||{};
   setBadge($('bMotion'),det.motion_active?'Motion ON':'Motion',det.motion_active?'warn':'');
   setBadge($('bPet'),det.pet_detected?'Pet ON':'Pet',det.pet_detected?'ok':'');
   setBadge($('bEating'),det.pet_eating?'Eating ON':'Eating',det.pet_eating?'ok':'');
   $('lastEatingDur').textContent=det.last_eating_duration_secs!=null?det.last_eating_duration_secs+'s':'-';
-  $('localTime').textContent=s.local_time_iso||'-';
   lastLocalIso=s.local_time_iso||'';
-  $('wifiRssi').textContent=s.sysinfo?.wifi_rssi_dbm!=null?s.sysinfo.wifi_rssi_dbm+' dBm':'-';
+  $('localTime').textContent=fmtLocalFriendly(lastLocalIso);
+  $('diagLocalTime').textContent=lastLocalIso||'-';
+  const rssi=s.sysinfo?.wifi_rssi_dbm;
+  const sigEl=$('wifiSignal');
+  sigEl.textContent=fmtSignal(rssi);
+  sigEl.title=rssi!=null?rssi+' dBm':'';
+  $('diagWifiRssi').textContent=rssi!=null?rssi+' dBm':'-';
   $('uptime').textContent=fmtUptime(s.sysinfo?.uptime_secs||0);
-  $('freeRam').textContent=((s.sysinfo?.mem_available_kb||0)/1024).toFixed(1)+' MB';
-  $('rssKb').textContent=s.sysinfo?.rss_kb!=null?(s.sysinfo.rss_kb/1024).toFixed(2)+' MB':'-';
+  $('diagFreeRam').textContent=((s.sysinfo?.mem_available_kb||0)/1024).toFixed(1)+' MB';
+  $('diagRssKb').textContent=s.sysinfo?.rss_kb!=null?(s.sysinfo.rss_kb/1024).toFixed(2)+' MB':'-';
   const bs=s.binary_source||'unknown';
-  setBadge($('binSource'),bs==='sd'?'SD':(bs==='flash'?'Flash':bs),bs==='sd'?'ok':(bs==='flash'?'warn':''));
+  setBadge($('binSource'),bs==='sd'?'SD card':(bs==='flash'?'Built-in':bs),(bs==='sd'||bs==='flash')?'ok':'');
+  $('diagBinSource').textContent=`${bs} (SD fallback active: ${s.sd_fallback_active?'yes':'no'})`;
   $('sdFallbackBanner').style.display=s.sd_fallback_active?'block':'none';
   $('rtspMain').value=s.camera?.main_url||'';
   $('rtspSub').value=s.camera?.sub_url||'';
