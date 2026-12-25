@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>libre-nibbles</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--text:#18202c;--muted:#64748b;--border:#e2e8f0;--accent:#2563eb;--ok:#16a34a;--warn:#d97706;--err:#dc2626;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--border:#334155;--accent:#3b82f6}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
+header h1{margin:0;font-size:17px;font-weight:700;display:flex;align-items:center;gap:8px}
+.badges{display:flex;gap:6px;flex-wrap:wrap}
+.badge{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--border);color:var(--muted);font-weight:600}
+.badge.ok{background:rgba(22,163,74,.18);color:var(--ok)}
+.badge.warn{background:rgba(217,119,6,.18);color:var(--warn)}
+.badge.err{background:rgba(220,38,38,.18);color:var(--err)}
+nav{display:flex;gap:4px;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--border);overflow-x:auto}
+nav button{border:0;background:transparent;color:var(--muted);padding:7px 12px;border-radius:8px;font-weight:600;cursor:pointer;white-space:nowrap}
+nav button.active{background:var(--accent);color:#fff}
+main{max-width:960px;margin:0 auto;padding:16px}
+.tab{display:none}.tab.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px}
+.card h2{margin:0 0 10px;font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.kpi{font-size:24px;font-weight:700}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)}
+.row:last-child{border-bottom:0}
+.controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+button.btn{background:var(--accent);color:#fff;border:0;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+button.btn.secondary{background:transparent;color:var(--text);border:1px solid var(--border)}
+button.btn.danger{background:var(--err)}
+button.btn:disabled{opacity:.5;cursor:not-allowed}
+input,select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font:inherit}
+input[type=number]{width:80px}
+textarea{width:100%;font-family:var(--mono);font-size:12px}
+.mono{font-family:var(--mono);font-size:12px;word-break:break-all}
+.muted{color:var(--muted);font-size:12px}
+.toast{position:fixed;bottom:16px;right:16px;background:var(--card);border:1px solid var(--accent);padding:10px 14px;border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.25);display:none;z-index:20}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-weight:600}
+pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:320px;overflow:auto;font-family:var(--mono);font-size:11px;margin:0;white-space:pre-wrap}
+.urlbox{display:flex;gap:6px;align-items:center;margin:6px 0}
+.urlbox input{flex:1;font-family:var(--mono);font-size:12px}
+.warnbox{background:rgba(217,119,6,.12);border:1px solid var(--warn);color:var(--warn);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>libre-nibbles <span class="muted" id="devName"></span></h1>
+  <div class="badges">
+    <span class="badge" id="bMcu">MCU</span>
+    <span class="badge" id="bMqtt">MQTT</span>
+    <span class="badge" id="bRtsp">RTSP</span>
+    <span class="badge" id="bFood">Food</span>
+  </div>
+</header>
+<nav>
+  <button class="active" data-tab="overview">Overview</button>
+  <button data-tab="schedule">Schedule</button>
+  <button data-tab="wifi">Wi-Fi</button>
+  <button data-tab="history">History &amp; Logs</button>
+  <button data-tab="settings">Settings &amp; Raw DP</button>
+</nav>
+<main>
+  <section id="tab-overview" class="tab active">
+    <div class="grid">
+      <div class="card">
+        <h2>Manual Feed</h2>
+        <div class="kpi" id="feedState">-</div>
+        <div class="muted" id="cooldownText">Ready</div>
+        <div class="controls">
+          <label>Portions <input type="number" id="feedPortions" min="1" max="12" value="1"></label>
+          <button class="btn" id="btnFeed">Feed Now</button>
+          <button class="btn secondary" id="btnFeedOne">Feed 1</button>
+          <label class="muted"><input type="checkbox" id="feedForce"> Force</label>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Daily Summary</h2>
+        <div class="row"><span>Today's portions</span><strong id="todayPortions">0</strong></div>
+        <div class="row"><span>Last feed</span><strong id="lastFeed">-</strong></div>
+        <div class="row"><span>Desiccant remaining</span><strong id="desiccantDays">-</strong></div>
+        <div class="row"><span>Fault bitmap</span><strong class="mono" id="faultBitmap">0x00</strong></div>
+      </div>
+      <div class="card">
+        <h2>System</h2>
+        <div class="row"><span>Local time</span><strong class="mono" id="localTime">-</strong></div>
+        <div class="row"><span>Wi-Fi RSSI</span><strong id="wifiRssi">-</strong></div>
+        <div class="row"><span>Uptime</span><strong id="uptime">-</strong></div>
+        <div class="row"><span>Available RAM</span><strong id="freeRam">-</strong></div>
+        <div class="row"><span>Daemon RSS</span><strong id="rssKb">-</strong></div>
+      </div>
+      <div class="card">
+        <h2>Camera RTSP</h2>
+        <div class="muted">Main stream</div>
+        <div class="urlbox"><input id="rtspMain" readonly><button class="btn secondary" onclick="copyEl('rtspMain')">Copy</button></div>
+        <div class="muted">Sub stream</div>
+        <div class="urlbox"><input id="rtspSub" readonly><button class="btn secondary" onclick="copyEl('rtspSub')">Copy</button></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-schedule" class="tab">
+    <div class="card">
+      <h2>Meal Plan (DP 0x01)</h2>
+      <div class="warnbox" id="schedWarn">DP 0x01 is pass-through in tuyaapp. Treat decoded 5-byte slots [days_mask, hour, min, portions, enabled] as tentative until verified via MCU readback.</div>
+      <div class="row"><span>MCU readback status</span><span class="badge" id="schedVerified">unverified</span></div>
+      <div class="row"><span>Raw hex</span><span class="mono" id="schedRawHex">(none)</span></div>
+      <div style="margin-top:10px">
+        <table>
+          <thead><tr><th>Days (mask)</th><th>Time</th><th>Portions</th><th>Enabled</th><th></th></tr></thead>
+          <tbody id="schedRows"></tbody>
+        </table>
+      </div>
+      <div class="controls">
+        <button class="btn secondary" id="btnAddSlot">+ Add Slot</button>
+        <button class="btn" id="btnSaveSlots">Save Slots</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Raw Hex Override</h2>
+      <textarea id="rawHexInput" rows="2" placeholder="e.g. 7f071e0201"></textarea>
+      <div class="controls">
+        <button class="btn secondary" id="btnSaveHex">Write Raw Hex</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-wifi" class="tab">
+    <div class="warnbox" id="wifiBanner" style="display:none"></div>
+    <div class="card">
+      <h2>Wi-Fi Status</h2>
+      <div class="row"><span>Mode</span><span class="badge" id="wifiMode">-</span></div>
+      <div class="row"><span>Connected SSID</span><strong id="wifiSsid">-</strong></div>
+      <div class="row"><span>Rescue AP SSID</span><strong class="mono" id="wifiApSsid">-</strong></div>
+      <div class="row"><span>Rescue AP IP</span><strong class="mono" id="wifiApIp">-</strong></div>
+      <div class="row"><span>AP Clients</span><strong id="wifiApClients">0</strong></div>
+      <div class="row"><span>Last Error</span><strong class="mono" id="wifiLastErr">-</strong></div>
+    </div>
+    <div class="card">
+      <h2>Available Networks</h2>
+      <div class="controls" style="margin-top:0;margin-bottom:8px">
+        <select id="wifiSelect" style="flex:1;min-width:180px"><option value="">-- Select scanned network --</option></select>
+        <button class="btn secondary" id="btnWifiScan">Rescan</button>
+      </div>
+      <div class="row"><label for="wifiInputSsid">SSID</label><input id="wifiInputSsid" style="flex:1;max-width:300px" placeholder="Network name" maxlength="32"></div>
+      <div class="row"><label for="wifiInputPsk">Password (optional)</label><input id="wifiInputPsk" type="password" style="flex:1;max-width:300px" placeholder="Leave blank for open network" maxlength="63"></div>
+      <div class="controls">
+        <button class="btn" id="btnWifiConnect">Connect &amp; Test</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-history" class="tab">
+    <div class="card">
+      <h2>Feed History (RAM ring buffer)</h2>
+      <table>
+        <thead><tr><th>Local Time</th><th>Source</th><th>Portions</th><th>Note</th></tr></thead>
+        <tbody id="histRows"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>System Logs</h2>
+      <div class="controls" style="margin-top:0;margin-bottom:8px">
+        <button class="btn secondary" id="btnRefreshLogs">Refresh Logs</button>
+      </div>
+      <pre class="logs" id="logBox"></pre>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <div class="card">
+      <h2>Feeder Settings</h2>
+      <div class="row"><label>Default feed portions</label><input type="number" id="setDefaultPortions" min="1" max="12"></div>
+      <div class="row"><label>Feed cooldown (seconds)</label><input type="number" id="setCooldown" min="0" max="600"></div>
+      <div class="row"><label>Desiccant interval (days)</label><input type="number" id="setDesiccantDays" min="1" max="365"></div>
+      <div class="row"><label>Status LED</label><input type="checkbox" id="setLed"></div>
+      <div class="controls">
+        <button class="btn" id="btnSaveSettings">Save Settings</button>
+        <button class="btn secondary" id="btnResetDesiccant">Reset Desiccant</button>
+        <button class="btn secondary" id="btnEnterAp">Enter Rescue AP Mode</button>
+        <button class="btn danger" id="btnReboot">Reboot Device</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Observed MCU DPs</h2>
+      <table>
+        <thead><tr><th>DP</th><th>Type</th><th>Decoded</th><th>Hex</th></tr></thead>
+        <tbody id="dpRows"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Send Raw DP Command</h2>
+      <div class="controls">
+        <label>DP (dec/hex) <input id="rawDpId" style="width:70px" placeholder="0x11"></label>
+        <label>Type <select id="rawDpType">
+          <option value="0">0: Raw</option><option value="1">1: Bool</option>
+          <option value="2">2: Value (u32 BE)</option><option value="3">3: String</option>
+          <option value="4">4: Enum</option><option value="5">5: Bitmap</option>
+        </select></label>
+        <label>Value Hex <input id="rawDpVal" style="width:160px" placeholder="01"></label>
+        <button class="btn secondary" id="btnSendDp">Send</button>
+      </div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+let slots=[];
+let toastTimer;
+let wifiAutoFocused=false;
+function toast(msg){const t=$('toast');t.textContent=msg;t.style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.style.display='none',3000);}
+function setBadge(el,text,cls){el.textContent=text;el.className='badge '+cls;}
+function copyEl(id){navigator.clipboard?.writeText($(id).value);toast('Copied URL');}
+function fmtUptime(s){const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return (d?d+'d ':'')+h+'h '+m+'m';}
+
+function switchTab(name){
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+  const el=$('tab-'+name);if(el)el.classList.add('active');
+  if(name==='history'){loadHistory();loadLogs();}
+  if(name==='schedule')loadSchedule();
+  if(name==='settings')loadDps();
+  if(name==='wifi')renderWifiFromLast();
+}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+
+async function api(path,opts){
+  const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+
+function renderStatus(data){
+  const s=data.status||data;
+  $('devName').textContent=s.device_name||'';
+  setBadge($('bMcu'),s.mcu_connected?'MCU online':'MCU offline',s.mcu_connected?'ok':'err');
+  setBadge($('bMqtt'),s.mqtt_connected?'MQTT online':'MQTT off',s.mqtt_connected?'ok':'');
+  setBadge($('bRtsp'),s.camera?.rtsp_online?'RTSP online':'RTSP down',s.camera?.rtsp_online?'ok':'warn');
+  setBadge($('bFood'),s.low_food?'Low food':(s.fault_active?'Fault':'Food OK'),s.low_food||s.fault_active?'err':'ok');
+  $('feedState').textContent=s.feed_state||'idle';
+  const cd=data.cooldown_remaining_secs||0;
+  $('cooldownText').textContent=cd>0?`Cooldown: ${cd}s remaining`:'Ready';
+  $('todayPortions').textContent=s.today_portions??0;
+  $('lastFeed').textContent=s.last_feed_portions?`${s.last_feed_portions} portion(s)`:'-';
+  $('desiccantDays').textContent=`${s.desiccant_days_remaining??'-'} / ${s.desiccant_interval_days??'-'} d`;
+  $('faultBitmap').textContent='0x'+(s.fault_bitmap||0).toString(16).padStart(2,'0');
+  $('localTime').textContent=s.local_time_iso||'-';
+  $('wifiRssi').textContent=s.sysinfo?.wifi_rssi_dbm!=null?s.sysinfo.wifi_rssi_dbm+' dBm':'-';
+  $('uptime').textContent=fmtUptime(s.sysinfo?.uptime_secs||0);
+  $('freeRam').textContent=((s.sysinfo?.mem_available_kb||0)/1024).toFixed(1)+' MB';
+  $('rssKb').textContent=s.sysinfo?.rss_kb!=null?(s.sysinfo.rss_kb/1024).toFixed(2)+' MB':'-';
+  $('rtspMain').value=s.camera?.main_url||'';
+  $('rtspSub').value=s.camera?.sub_url||'';
+  $('feedPortions').max=s.max_portions||12;
+  if(document.activeElement!==$('setDefaultPortions'))$('setDefaultPortions').value=s.default_portions||1;
+  if(document.activeElement!==$('setCooldown'))$('setCooldown').value=s.feed_cooldown_secs??15;
+  if(document.activeElement!==$('setDesiccantDays'))$('setDesiccantDays').value=s.desiccant_interval_days??30;
+  $('setLed').checked=!!s.indicator_led;
+  if(s.wifi)renderWifi(s.wifi);
+}
+
+let lastWifi=null;
+function renderWifiFromLast(){if(lastWifi)renderWifi(lastWifi);}
+function renderWifi(w){
+  lastWifi=w;
+  const modeCls=w.mode==='sta_connected'?'ok':(w.mode==='ap_rescue'?'err':'warn');
+  setBadge($('wifiMode'),w.mode||'-',modeCls);
+  $('wifiSsid').textContent=w.ssid||'-';
+  $('wifiApSsid').textContent=w.ap_ssid||'-';
+  $('wifiApIp').textContent=w.ap_ip||'-';
+  $('wifiApClients').textContent=w.ap_clients??0;
+  $('wifiLastErr').textContent=w.last_error||'-';
+  const banner=$('wifiBanner');
+  if(w.mode==='ap_rescue'||w.last_error){
+    const parts=[];
+    if(w.mode==='ap_rescue')parts.push(`Rescue AP active (${w.ap_ssid} @ ${w.ap_ip}). Select a Wi-Fi network to reconnect.`);
+    if(w.last_error)parts.push(`Last error: ${w.last_error}`);
+    banner.textContent=parts.join(' ');
+    banner.style.display='block';
+  }else{
+    banner.style.display='none';
+  }
+  const sel=$('wifiSelect');
+  const prev=sel.value;
+  sel.innerHTML='<option value="">-- Select scanned network --</option>';
+  (w.cached_scan||[]).forEach(n=>{
+    const opt=document.createElement('option');
+    opt.value=n.ssid;
+    opt.textContent=`${n.ssid} (${n.rssi_dbm} dBm${n.secured?', secured':', open'})`;
+    sel.appendChild(opt);
+  });
+  if(prev)sel.value=prev;
+  if(!wifiAutoFocused&&w.mode==='ap_rescue'){wifiAutoFocused=true;switchTab('wifi');}
+}
+$('wifiSelect').onchange=e=>{if(e.target.value)$('wifiInputSsid').value=e.target.value;};
+$('btnWifiScan').onclick=async()=>{
+  $('btnWifiScan').disabled=true;
+  try{
+    const r=await api('/api/v1/wifi/scan',{method:'POST'});
+    toast(`Found ${(r.networks||[]).length} network(s)`);
+    loadStatus();
+  }catch(e){toast('Scan failed: '+e.message);}
+  finally{$('btnWifiScan').disabled=false;}
+};
+$('btnWifiConnect').onclick=async()=>{
+  const ssid=$('wifiInputSsid').value.trim();
+  const psk=$('wifiInputPsk').value;
+  if(!ssid){toast('Enter an SSID');return;}
+  try{
+    await api('/api/v1/wifi/connect',{method:'POST',body:JSON.stringify({ssid,psk:psk||null})});
+    toast('Testing connection to '+ssid+'...');
+  }catch(e){toast('Connect failed: '+e.message);}
+};
+$('btnEnterAp').onclick=async()=>{
+  if(confirm('Switch to Rescue AP Mode? Current Wi-Fi connection will drop.')){
+    try{await api('/api/v1/wifi/ap-mode',{method:'POST'});toast('Entering Rescue AP Mode...');}
+    catch(e){toast(e.message);}
+  }
+};
+
+async function loadStatus(){try{renderStatus(await api('/api/v1/status'));}catch(e){}}
+async function doFeed(portions,force){
+  try{const r=await api('/api/v1/feed',{method:'POST',body:JSON.stringify({portions:Number(portions),force:!!force})});toast('Fed '+r.portions+' portion(s)');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
+loadStatus();}
+  catch(e){toast('Feed failed: '+e.message);}
+}
+$('btnFeed').onclick=()=>doFeed($('feedPortions').value,$('feedForce').checked);
+$('btnFeedOne').onclick=()=>doFeed(1,$('feedForce').checked);
+
+function renderSlots(){
+  const tb=$('schedRows');tb.innerHTML='';
+  slots.forEach((sl,i)=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td><input type="text" value="0x${sl.days_mask.toString(16).padStart(2,'0')}" style="width:60px" onchange="slots[${i}].days_mask=parseInt(this.value)||0"></td>`+
+      `<td><input type="number" min="0" max="23" value="${sl.hour}" style="width:54px" onchange="slots[${i}].hour=+this.value">:<input type="number" min="0" max="59" value="${sl.minute}" style="width:54px" onchange="slots[${i}].minute=+this.value"></td>`+
+      `<td><input type="number" min="1" max="12" value="${sl.portions}" style="width:58px" onchange="slots[${i}].portions=+this.value"></td>`+
+      `<td><input type="checkbox" ${sl.enabled?'checked':''} onchange="slots[${i}].enabled=this.checked"></td>`+
+      `<td><button class="btn secondary" onclick="slots.splice(${i},1);renderSlots()">X</button></td>`;
+    tb.appendChild(tr);
+  });
+}
+async function loadSchedule(){
+  try{
+    const d=await api('/api/v1/schedule');
+    setBadge($('schedVerified'),d.verified?'verified':'unverified',d.verified?'ok':'warn');
+    $('schedRawHex').textContent=d.raw_hex||'(none)';
+    $('rawHexInput').value=d.raw_hex||'';
+    slots=d.slots||[];
+    renderSlots();
+  }catch(e){}
+}
+$('btnAddSlot').onclick=()=>{slots.push({days_mask:0x7f,hour:8,minute:0,portions:1,enabled:true});renderSlots();};
+$('btnSaveSlots').onclick=async()=>{try{await api('/api/v1/schedule',{method:'PUT',body:JSON.stringify({slots})});toast('Meal plan sent');loadSchedule();}catch(e){toast(e.message);}};
+$('btnSaveHex').onclick=async()=>{try{await api('/api/v1/schedule',{method:'PUT',body:JSON.stringify({raw_hex:$('rawHexInput').value})});toast('Raw hex sent');loadSchedule();}catch(e){toast(e.message);}};
+
+async function loadHistory(){
+  try{
+    const d=await api('/api/v1/history');
+    const tb=$('histRows');tb.innerHTML='';
+    (d.history||[]).forEach(h=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td class="mono">${h.ts_local}</td><td>${h.source}</td><td>${h.portions}</td><td class="muted">${h.note||''}</td>`;
+      tb.appendChild(tr);
+    });
+  }catch(e){}
+}
+async function loadLogs(){
+  try{
+    const d=await api('/api/v1/system/logs');
+    $('logBox').textContent=(d.logs||[]).map(l=>`[${l.level}] ${l.target}: ${l.message}`).join('\n');
+  }catch(e){}
+}
+$('btnRefreshLogs').onclick=loadLogs;
+
+async function loadDps(){
+  try{
+    const d=await api('/api/v1/dp/raw');
+    const tb=$('dpRows');tb.innerHTML='';
+    (d.dps||[]).forEach(p=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td class="mono">0x${p.dp_id.toString(16).padStart(2,'0')}</td><td>${p.wire_type}</td><td>${p.decoded}</td><td class="mono">${p.value_hex}</td>`;
+      tb.appendChild(tr);
+    });
+  }catch(e){}
+}
+$('btnSaveSettings').onclick=async()=>{
+  try{
+    await api('/api/v1/settings',{method:'PATCH',body:JSON.stringify({
+      default_portions:+$('setDefaultPortions').value,
+      feed_cooldown_secs:+$('setCooldown').value,
+      desiccant_interval_days:+$('setDesiccantDays').value,
+      indicator_led:$('setLed').checked
+    })});
+    toast('Settings saved');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
+loadStatus();
+  }catch(e){toast(e.message);}
+};
+$('btnResetDesiccant').onclick=async()=>{try{await api('/api/v1/desiccant/reset',{method:'POST'});toast('Desiccant reset');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
+loadStatus();}catch(e){toast(e.message);}};
+$('btnReboot').onclick=async()=>{if(confirm('Reboot feeder?')){try{await api('/api/v1/system/reboot',{method:'POST'});toast('Rebooting...');}catch(e){toast(e.message);}}};
+$('btnSendDp').onclick=async()=>{
+  try{
+    const idRaw=$('rawDpId').value.trim();
+    const dp_id=idRaw.startsWith('0x')?parseInt(idRaw,16):parseInt(idRaw,10);
+    await api('/api/v1/dp/raw',{method:'POST',body:JSON.stringify({dp_id,wire_type:+$('rawDpType').value,value_hex:$('rawDpVal').value.trim()})});
+    toast('Raw DP sent');
+  }catch(e){toast(e.message);}
+};
+
+if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
+loadStatus();
+const es=new EventSource('/api/v1/events');
+es.onmessage=()=>{if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
+loadStatus();};
+setInterval(loadStatus,15000);
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+[package]
+name = "libre-nibbles"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight local daemon for the rooted Oneisall PF11 dual-camera pet feeder"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/craigcabrey/libre-nibbles"
+readme = "README.md"
+keywords = ["oneisall", "pf11", "mqtt", "home-assistant", "embedded"]
+categories = ["embedded", "hardware-support"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+bytes = "1"
+futures-core = "0.3"
+libc = "0.2"
+nix = { version = "0.29", default-features = false, features = ["term"] }
+rumqttc = { version = "0.24", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "signal", "macros"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry"] }
+
+[build-dependencies]
+flate2 = "1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,54 @@
+# libre-nibbles configuration (/ext/etc/libre-nibbles/config.toml)
+
+device_name = "Oneisall PF11"
+
+# Transport: "uart" (default, direct /dev/ttyS2 when sepcamera serial_com_cfg.json
+# has empty ComList — camera-crash independent) or "sepcam_ipc".
+transport = "uart"
+sepcam_socket = "/tmp/.SDK_IPC_LINK"
+uart_device = "/dev/ttyS2"
+uart_baud = 115200
+
+http_bind = "0.0.0.0"
+http_port = 80
+state_path = "/ext/etc/libre-nibbles/state.json"
+
+# Pure-Rust POSIX TZ/DST string (no zoneinfo required).
+posix_tz = "UTC0"
+# Example US Pacific:
+# posix_tz = "PST8PDT,M3.2.0,M11.1.0"
+ntp_servers = ["192.168.1.1", "162.159.200.1", "216.239.35.0"]
+ntp_port = 123
+ntp_sync_interval_secs = 21600
+
+max_portions = 12
+default_portions = 1
+feed_cooldown_secs = 15
+desiccant_interval_days = 30
+heartbeat_interval_secs = 15
+time_sync_interval_secs = 3600
+rtsp_port = 554
+log_level = "info"
+
+[mqtt]
+enabled = false
+host = "192.168.1.10"
+port = 1883
+# username = "mqtt_user"
+# password = "mqtt_password"
+prefix = "libre-nibbles"
+discovery_prefix = "homeassistant"
+keep_alive_secs = 30
+
+[wifi]
+enabled = true
+interface = "wlan0"
+wpa_conf_path = "/ext/etc/wpa_supplicant.conf"
+ap_ssid_prefix = "libre-nibbles"
+# Leave unset for an open setup network; set 8..63 chars to enable WPA2-PSK CCMP.
+# ap_passphrase = "change-me-please"
+ap_ip = "192.168.175.1"
+ap_channel = 6
+ap_fallback_timeout_secs = 180
+ap_retry_sta_secs = 600
+reset_button_triggers_ap = true
