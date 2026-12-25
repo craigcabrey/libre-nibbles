@@ -23,6 +23,13 @@ use crate::mcu::uart::DirectUartTransport;
 use crate::mcu::{CommandHandle, McuSupervisor};
 use crate::state::{LogRing, LogRingLayer, SharedState, StateEvent};
 
+const TIME_SYNC_FLAG_PATH: &str = "/tmp/time_sync.txt";
+const MIN_VALID_UNIX_2026: u64 = 1_767_225_600;
+
+fn touch_time_sync_flag() {
+    let _ = std::fs::write(TIME_SYNC_FLAG_PATH, "");
+}
+
 struct CliArgs {
     config_path: PathBuf,
     show_version: bool,
@@ -115,6 +122,10 @@ async fn main() {
     let persisted = PersistedState::load(&cfg.state_path(), &cfg);
     let shared = SharedState::new(cfg.clone(), &persisted, logs);
 
+    if ntp::now_unix_secs() >= MIN_VALID_UNIX_2026 {
+        touch_time_sync_flag();
+    }
+
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let mcu_handle = CommandHandle::new(cmd_tx);
 
@@ -131,6 +142,7 @@ async fn main() {
             match ntp::sync_any(&servers, ntp_shared.config.ntp_port).await {
                 Ok((server, ts)) => {
                     info!(server = %server, unix_secs = ts, "SNTP sync complete");
+                    touch_time_sync_flag();
                     {
                         let mut st = ntp_shared.state.write().await;
                         st.ntp_last_sync_unix = Some(ts);
@@ -185,6 +197,10 @@ async fn main() {
     let mqtt_shared = shared.clone();
     let mqtt_mcu = mcu_handle.clone();
     tokio::spawn(mqtt::run_mqtt(mqtt_shared, mqtt_mcu));
+
+    if cfg.detection.enabled {
+        tokio::spawn(camera::alarm::run_alarm_listener(shared.clone()));
+    }
 
     let web_shared = shared.clone();
     let web_mcu = mcu_handle.clone();

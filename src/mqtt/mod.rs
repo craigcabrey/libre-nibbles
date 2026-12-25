@@ -101,6 +101,11 @@ async fn publish_state(client: &AsyncClient, shared: &SharedState, topics: &Devi
         let last_feed_iso = st
             .last_feed_unix
             .map(|ts| shared.tz.local_from_unix(ts as i64).format_iso_local());
+        let active_faults = if st.faults.is_empty() {
+            "none".to_string()
+        } else {
+            st.faults.join(", ")
+        };
         json!({
             "feed_state": st.feed_state,
             "today_portions": st.today_portions,
@@ -110,8 +115,17 @@ async fn publish_state(client: &AsyncClient, shared: &SharedState, topics: &Devi
             "indicator_led": st.indicator_led,
             "desiccant_days_remaining": st.desiccant_days_remaining,
             "fault_bitmap": st.fault_bitmap,
+            "faults": st.faults,
+            "active_faults": active_faults,
+            "food_jam": st.food_jam,
             "low_food": st.low_food,
             "fault_active": st.fault_active,
+            "motion_active": st.detection.motion_active,
+            "pet_detected": st.detection.pet_detected,
+            "pet_eating": st.detection.pet_eating,
+            "sound_active": st.detection.sound_active,
+            "last_eating_duration_secs": st.detection.last_eating_duration_secs,
+            "pet_visits_today": st.detection.pet_visits_today,
             "wifi_rssi_dbm": st.sysinfo.wifi_rssi_dbm,
             "uptime_secs": st.sysinfo.uptime_secs,
             "mem_available_kb": st.sysinfo.mem_available_kb,
@@ -264,6 +278,15 @@ pub async fn run_mqtt(shared: SharedState, mcu: CommandHandle) {
                             "ts_unix": ts_unix,
                         }).to_string();
                         let _ = client.publish(&topics.feed_event, QoS::AtMostOnce, false, ev_payload).await;
+                        publish_state(&client, &shared, &topics).await;
+                    }
+                    Ok(StateEvent::PetVisitCompleted { mode, duration_secs, ts_unix }) => {
+                        let ev_payload = json!({
+                            "event_type": mode,
+                            "duration_secs": duration_secs,
+                            "ts_unix": ts_unix,
+                        }).to_string();
+                        let _ = client.publish(&topics.pet_visit_event, QoS::AtMostOnce, false, ev_payload).await;
                         publish_state(&client, &shared, &topics).await;
                     }
                     Ok(_) => {

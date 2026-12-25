@@ -182,6 +182,22 @@ pub struct WifiState {
     pub ap_clients: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DetectionState {
+    pub ipc_connected: bool,
+    pub motion_active: bool,
+    pub pet_detected: bool,
+    pub pet_eating: bool,
+    pub sound_active: bool,
+    pub last_motion_unix: Option<u64>,
+    pub last_pet_unix: Option<u64>,
+    pub last_eating_unix: Option<u64>,
+    pub last_sound_unix: Option<u64>,
+    pub last_eating_duration_secs: Option<u32>,
+    pub last_pet_area: Option<u32>,
+    pub pet_visits_today: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateEvent {
@@ -201,6 +217,12 @@ pub enum StateEvent {
         connected: bool,
     },
     WifiChanged,
+    DetectionChanged,
+    PetVisitCompleted {
+        mode: String,
+        duration_secs: u32,
+        ts_unix: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +238,8 @@ pub struct FeederState {
     pub mcu_last_heartbeat_unix: Option<u64>,
     pub feed_state: String,
     pub fault_bitmap: u8,
+    pub faults: Vec<String>,
+    pub food_jam: bool,
     pub low_food: bool,
     pub fault_active: bool,
     pub indicator_led: bool,
@@ -243,6 +267,7 @@ pub struct FeederState {
     pub reset_requests_seen: u32,
     pub mqtt_connected: bool,
     pub wifi: WifiState,
+    pub detection: DetectionState,
 }
 
 impl FeederState {
@@ -288,6 +313,8 @@ impl FeederState {
             mcu_last_heartbeat_unix: None,
             feed_state: "idle".to_string(),
             fault_bitmap: 0,
+            faults: Vec::new(),
+            food_jam: false,
             low_food: false,
             fault_active: false,
             indicator_led: persisted.indicator_led,
@@ -323,6 +350,7 @@ impl FeederState {
                 cached_scan: Vec::new(),
                 ap_clients: 0,
             },
+            detection: DetectionState::default(),
         }
     }
 
@@ -349,6 +377,7 @@ impl FeederState {
         if self.today_key != key {
             self.today_key = key;
             self.today_portions = 0;
+            self.detection.pet_visits_today = 0;
         }
         self.today_portions = self.today_portions.saturating_add(portions as u32);
         self.last_feed_unix = Some(now_u);
@@ -377,6 +406,7 @@ impl FeederState {
         if self.today_key != key && !self.today_key.is_empty() {
             self.today_key = key;
             self.today_portions = 0;
+            self.detection.pet_visits_today = 0;
         }
         self.local_time_iso = local.format_iso_local();
         self.desiccant_days_remaining = compute_desiccant_days_remaining(
@@ -400,7 +430,9 @@ impl FeederState {
     pub fn set_fault_bitmap(&mut self, bitmap: u8) -> bool {
         let changed = bitmap != self.fault_bitmap;
         self.fault_bitmap = bitmap;
+        self.food_jam = (bitmap & crate::mcu::dp::FAULT_FOOD_JAM) != 0;
         self.low_food = (bitmap & crate::mcu::dp::FAULT_LOW_FOOD) != 0;
+        self.faults = crate::mcu::dp::decode_faults(bitmap);
         self.fault_active = bitmap != 0;
         changed
     }

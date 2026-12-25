@@ -45,6 +45,8 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 .urlbox{display:flex;gap:6px;align-items:center;margin:6px 0}
 .urlbox input{flex:1;font-family:var(--mono);font-size:12px}
 .warnbox{background:rgba(217,119,6,.12);border:1px solid var(--warn);color:var(--warn);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px}
+.faultbox{background:rgba(220,38,38,.12);border:1px solid var(--err);color:var(--err);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:12px;display:none;align-items:center;gap:6px;flex-wrap:wrap}
+.fault-chip{font-family:var(--mono);font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:rgba(220,38,38,.18);color:var(--err)}
 .next-meal{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,.09);border:1px solid rgba(37,99,235,.22);font-size:12px;margin-top:8px}
 .meal-card{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px}
 .meal-card.off{opacity:.58}
@@ -86,6 +88,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
 </nav>
 <main>
   <section id="tab-overview" class="tab active">
+    <div class="faultbox" id="faultBanner"></div>
     <div class="grid">
       <div class="card">
         <h2>Manual Feed</h2>
@@ -104,6 +107,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
         <div class="row"><span>Last feed</span><strong id="lastFeed">-</strong></div>
         <div class="row"><span>Desiccant remaining</span><strong id="desiccantDays">-</strong></div>
         <div class="row"><span>Fault bitmap</span><strong class="mono" id="faultBitmap">0x00</strong></div>
+        <div class="row"><span>Detection</span><span class="badges"><span class="badge" id="bMotion">Motion</span><span class="badge" id="bPet">Pet</span><span class="badge" id="bEating">Eating</span></span></div>
+        <div class="row"><span>Last eating duration</span><strong id="lastEatingDur">-</strong></div>
         <div class="next-meal"><span>Next scheduled meal</span><strong id="nextMealOverview">No active meals</strong></div>
       </div>
       <div class="card">
@@ -310,6 +315,19 @@ function renderStatus(data){
   $('lastFeed').textContent=s.last_feed_portions?`${s.last_feed_portions} portion(s)`:'-';
   $('desiccantDays').textContent=`${s.desiccant_days_remaining??'-'} / ${s.desiccant_interval_days??'-'} d`;
   $('faultBitmap').textContent='0x'+(s.fault_bitmap||0).toString(16).padStart(2,'0');
+  const faults=s.faults||[];
+  const fb=$('faultBanner');
+  if(faults.length){
+    fb.innerHTML='<strong>Active faults:</strong> '+faults.map(f=>`<span class="fault-chip">${esc(f)}</span>`).join(' ');
+    fb.style.display='flex';
+  }else{
+    fb.style.display='none';
+  }
+  const det=s.detection||{};
+  setBadge($('bMotion'),det.motion_active?'Motion ON':'Motion',det.motion_active?'warn':'');
+  setBadge($('bPet'),det.pet_detected?'Pet ON':'Pet',det.pet_detected?'ok':'');
+  setBadge($('bEating'),det.pet_eating?'Eating ON':'Eating',det.pet_eating?'ok':'');
+  $('lastEatingDur').textContent=det.last_eating_duration_secs!=null?det.last_eating_duration_secs+'s':'-';
   $('localTime').textContent=s.local_time_iso||'-';
   lastLocalIso=s.local_time_iso||'';
   $('wifiRssi').textContent=s.sysinfo?.wifi_rssi_dbm!=null?s.sysinfo.wifi_rssi_dbm+' dBm':'-';
@@ -452,7 +470,7 @@ async function loadHistory(){
     const tb=$('histRows');tb.innerHTML='';
     (d.history||[]).forEach(h=>{
       const tr=document.createElement('tr');
-      tr.innerHTML=`<td class="mono">${h.ts_local}</td><td>${h.source}</td><td>${h.portions}</td><td class="muted">${h.note||''}</td>`;
+      tr.innerHTML=`<td class="mono">${h.ts_local}</td><td>${h.source}</td><td>${h.portions||'-'}</td><td class="muted">${esc(h.note||'')}</td>`;
       tb.appendChild(tr);
     });
   }catch(e){}

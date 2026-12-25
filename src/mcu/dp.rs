@@ -28,7 +28,38 @@ pub const DP_PLAY_MEAL_CALL_AUDIO: u8 = 0x71; // Value (u32 BE)
 pub const DP_BOOL_94: u8 = 0x94; // Bool
 
 /// Fault bitmap bit flags inside `DP 0x0D`.
+pub const FAULT_FOOD_JAM: u8 = 0x01;
 pub const FAULT_LOW_FOOD: u8 = 0x02;
+pub const FAULT_FOOD_EMPTY: u8 = 0x04;
+pub const FAULT_MOTOR_OR_BATTERY: u8 = 0x08;
+pub const FAULT_LID_OR_POWER: u8 = 0x10;
+
+/// Decode a `DP 0x0D` fault bitmap into named fault strings.
+/// Emits known flag names plus `"fault_bit_<n>"` for any set bits in `5..8`.
+pub fn decode_faults(bitmap: u8) -> Vec<String> {
+    let mut out = Vec::new();
+    if (bitmap & FAULT_FOOD_JAM) != 0 {
+        out.push("food_jam".to_string());
+    }
+    if (bitmap & FAULT_LOW_FOOD) != 0 {
+        out.push("low_food".to_string());
+    }
+    if (bitmap & FAULT_FOOD_EMPTY) != 0 {
+        out.push("food_empty".to_string());
+    }
+    if (bitmap & FAULT_MOTOR_OR_BATTERY) != 0 {
+        out.push("motor_or_battery_fault".to_string());
+    }
+    if (bitmap & FAULT_LID_OR_POWER) != 0 {
+        out.push("lid_or_power_fault".to_string());
+    }
+    for bit in 5..8u8 {
+        if (bitmap & (1u8 << bit)) != 0 {
+            out.push(format!("fault_bit_{bit}"));
+        }
+    }
+    out
+}
 
 /// Confirmed Tuya MSB-first day-of-week bit flags for `DP 0x01` `days_mask`.
 /// Verified live on Oneisall PF11 MCU `v2.24.24`.
@@ -178,7 +209,11 @@ impl DpEntry {
             DpWireType::Bitmap => match self.as_u8() {
                 Some(v) if self.id == DP_FAULT_BITMAP => {
                     let low = (v & FAULT_LOW_FOOD) != 0;
-                    format!("bitmap(0x{v:02x}, low_food={low})")
+                    let names = decode_faults(v);
+                    format!(
+                        "bitmap(0x{v:02x}, low_food={low}, faults=[{}])",
+                        names.join(",")
+                    )
                 }
                 Some(v) => format!("bitmap(0x{v:02x})"),
                 None => "bitmap(?)".to_string(),
@@ -372,6 +407,35 @@ mod tests {
 
         let clear = DpEntry::bitmap_u8(DP_FAULT_BITMAP, 0x00);
         assert!(clear.describe().contains("low_food=false"));
+    }
+
+    #[test]
+    fn decode_faults_names_all_bits() {
+        assert!(decode_faults(0x00).is_empty());
+        assert_eq!(decode_faults(FAULT_FOOD_JAM), vec!["food_jam"]);
+        assert_eq!(decode_faults(FAULT_LOW_FOOD), vec!["low_food"]);
+        assert_eq!(decode_faults(FAULT_FOOD_EMPTY), vec!["food_empty"]);
+        assert_eq!(
+            decode_faults(FAULT_MOTOR_OR_BATTERY),
+            vec!["motor_or_battery_fault"]
+        );
+        assert_eq!(
+            decode_faults(FAULT_LID_OR_POWER),
+            vec!["lid_or_power_fault"]
+        );
+        assert_eq!(
+            decode_faults(0xFF),
+            vec![
+                "food_jam",
+                "low_food",
+                "food_empty",
+                "motor_or_battery_fault",
+                "lid_or_power_fault",
+                "fault_bit_5",
+                "fault_bit_6",
+                "fault_bit_7",
+            ]
+        );
     }
 
     #[test]

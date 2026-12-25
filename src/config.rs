@@ -79,6 +79,32 @@ impl Default for WifiConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DetectionConfig {
+    pub enabled: bool,
+    pub motion_hold_secs: u64,
+    pub sound_hold_secs: u64,
+    pub pet_timeout_secs: u64,
+    pub eating_area_threshold: u32,
+    pub presence_dwell_secs: u64,
+    pub eating_dwell_secs: u64,
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            motion_hold_secs: 15,
+            sound_hold_secs: 15,
+            pet_timeout_secs: 10,
+            eating_area_threshold: 460_800,
+            presence_dwell_secs: 5,
+            eating_dwell_secs: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub device_name: String,
     pub transport: TransportKind,
@@ -103,6 +129,7 @@ pub struct Config {
     pub log_level: String,
     pub mqtt: MqttConfig,
     pub wifi: WifiConfig,
+    pub detection: DetectionConfig,
 }
 
 impl Default for Config {
@@ -135,6 +162,7 @@ impl Default for Config {
             log_level: "info".to_string(),
             mqtt: MqttConfig::default(),
             wifi: WifiConfig::default(),
+            detection: DetectionConfig::default(),
         }
     }
 }
@@ -352,6 +380,13 @@ mod tests {
         assert_eq!(cfg.wifi.ap_fallback_timeout_secs, 180);
         assert_eq!(cfg.wifi.ap_retry_sta_secs, 600);
         assert!(cfg.wifi.reset_button_triggers_ap);
+        assert!(cfg.detection.enabled);
+        assert_eq!(cfg.detection.motion_hold_secs, 15);
+        assert_eq!(cfg.detection.sound_hold_secs, 15);
+        assert_eq!(cfg.detection.pet_timeout_secs, 10);
+        assert_eq!(cfg.detection.eating_area_threshold, 460_800);
+        assert_eq!(cfg.detection.presence_dwell_secs, 5);
+        assert_eq!(cfg.detection.eating_dwell_secs, 10);
     }
 
     #[test]

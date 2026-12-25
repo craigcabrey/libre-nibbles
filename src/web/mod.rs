@@ -15,6 +15,8 @@ pub fn build_router(shared: SharedState, mcu: CommandHandle, wifi: WifiHandle) -
     let ctx = AppContext { shared, mcu, wifi };
     Router::new()
         .route("/", get(api::serve_index))
+        .route("/health", get(api::get_health))
+        .route("/healthz", get(api::get_health))
         .route("/api/v1/status", get(api::get_status))
         .route("/api/v1/feed", post(api::post_feed))
         .route(
@@ -459,5 +461,95 @@ mod tests {
         let reloaded = PersistedState::load(std::path::Path::new(&state_path), &cfg);
         assert_eq!(reloaded.schedule_labels, vec!["Breakfast".to_string()]);
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_200_when_healthy_and_503_when_degraded() {
+        let cfg = Config::default();
+        let shared = SharedState::new(
+            Arc::new(cfg.clone()),
+            &PersistedState::from_config(&cfg),
+            LogRing::new(),
+        );
+        let mcu = spawn_mock_mcu(shared.clone());
+        let (wifi, _) = spawn_mock_wifi();
+        let app = build_router(shared.clone(), mcu, wifi);
+
+        // Initially unhealthy (mcu_connected=false, rtsp_online=false) -> 503.
+        for uri in ["/health", "/healthz"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["healthy"], false);
+            assert_eq!(v["status"], "degraded");
+            assert_eq!(v["fault_bitmap"], "0x00");
+            assert!(v.get("checks").is_some());
+            assert!(v["checks"].get("mcu_connected").is_some());
+            assert!(v["checks"].get("mcu_heartbeat_age_secs").is_some());
+            assert!(v["checks"].get("rtsp_online").is_some());
+            assert!(v["checks"].get("sepcam_ipc_connected").is_some());
+            assert!(v["checks"].get("ntp_synced").is_some());
+            assert!(v["checks"].get("mqtt_enabled").is_some());
+            assert!(v["checks"].get("mqtt_connected").is_some());
+            assert!(v["checks"].get("fault_active").is_some());
+            assert!(v["checks"].get("low_food").is_some());
+            assert!(v["checks"].get("food_jam").is_some());
+            assert!(v.get("uptime_secs").is_some());
+            assert!(v.get("mem_available_kb").is_some());
+            assert!(v.get("rss_kb").is_some());
+        }
+
+        // Healthy -> 200 OK.
+        {
+            let mut st = shared.state.write().await;
+            st.mcu_connected = true;
+            st.camera.rtsp_online = true;
+            st.detection.ipc_connected = true;
+            st.mcu_last_heartbeat_unix = Some(crate::ntp::now_unix_secs());
+            st.set_fault_bitmap(0x00);
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["healthy"], true);
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["checks"]["sepcam_ipc_connected"], true);
+
+        // Active fault (food_jam | low_food = 0x03) -> 503 with named faults.
+        shared.state.write().await.set_fault_bitmap(0x03);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["healthy"], false);
+        assert_eq!(v["status"], "degraded");
+        assert_eq!(v["fault_bitmap"], "0x03");
+        assert_eq!(v["faults"], serde_json::json!(["food_jam", "low_food"]));
+        assert_eq!(v["checks"]["food_jam"], true);
+        assert_eq!(v["checks"]["low_food"], true);
+        assert_eq!(v["checks"]["fault_active"], true);
     }
 }

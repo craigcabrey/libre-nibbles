@@ -54,6 +54,48 @@ pub async fn get_status(State(ctx): State<AppContext>) -> impl IntoResponse {
     }))
 }
 
+pub async fn get_health(State(ctx): State<AppContext>) -> Response {
+    let st = ctx.shared.state.read().await;
+    let now_u = ntp::now_unix_secs();
+    let mcu_heartbeat_age_secs = st
+        .mcu_last_heartbeat_unix
+        .map(|ts| now_u.saturating_sub(ts));
+    let ntp_synced = st.ntp_last_sync_unix.is_some() || now_u >= 1_767_225_600;
+    let mqtt_enabled = ctx.shared.config.mqtt.enabled;
+    let healthy = st.mcu_connected && st.camera.rtsp_online && !st.fault_active;
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let status = if healthy { "ok" } else { "degraded" };
+    (
+        code,
+        Json(json!({
+            "healthy": healthy,
+            "status": status,
+            "checks": {
+                "mcu_connected": st.mcu_connected,
+                "mcu_heartbeat_age_secs": mcu_heartbeat_age_secs,
+                "rtsp_online": st.camera.rtsp_online,
+                "sepcam_ipc_connected": st.detection.ipc_connected,
+                "ntp_synced": ntp_synced,
+                "mqtt_enabled": mqtt_enabled,
+                "mqtt_connected": st.mqtt_connected,
+                "fault_active": st.fault_active,
+                "low_food": st.low_food,
+                "food_jam": st.food_jam,
+            },
+            "faults": st.faults,
+            "fault_bitmap": format!("0x{:02x}", st.fault_bitmap),
+            "uptime_secs": st.sysinfo.uptime_secs,
+            "mem_available_kb": st.sysinfo.mem_available_kb,
+            "rss_kb": st.sysinfo.rss_kb,
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct FeedRequest {
     pub portions: Option<u8>,

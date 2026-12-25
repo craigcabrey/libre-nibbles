@@ -52,3 +52,12 @@ ap_channel = 6
 ap_fallback_timeout_secs = 180
 ap_retry_sta_secs = 600
 reset_button_triggers_ap = true
+
+[detection]
+enabled = true
+motion_hold_secs = 15
+sound_hold_secs = 15
+pet_timeout_secs = 10
+eating_area_threshold = 460800
+presence_dwell_secs = 5
+eating_dwell_secs = 10

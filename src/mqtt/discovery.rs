@@ -13,6 +13,7 @@ pub struct DeviceTopics {
     pub availability: String,
     pub state: String,
     pub feed_event: String,
+    pub pet_visit_event: String,
     pub cmd_feed_now: String,
     pub cmd_feed_one: String,
     pub cmd_desiccant_reset: String,
@@ -28,6 +29,7 @@ impl DeviceTopics {
             availability: format!("{base}/availability"),
             state: format!("{base}/state"),
             feed_event: format!("{base}/event/feed"),
+            pet_visit_event: format!("{base}/event/pet_visit"),
             cmd_feed_now: format!("{base}/cmd/feed_now"),
             cmd_feed_one: format!("{base}/cmd/feed_one"),
             cmd_desiccant_reset: format!("{base}/cmd/desiccant_reset"),
@@ -68,7 +70,7 @@ pub fn build_discovery_messages(
         "sw_version": sw_version,
     });
 
-    let mut out = Vec::with_capacity(19);
+    let mut out = Vec::with_capacity(27);
 
     let push = |out: &mut Vec<DiscoveryMessage>, component: &str, obj_id: &str, mut body: Value| {
         let obj = body
@@ -344,6 +346,109 @@ pub fn build_discovery_messages(
         }),
     );
 
+    // Phase 2: detection, food jam, eating duration, active faults, pet visit event
+    push(
+        &mut out,
+        "binary_sensor",
+        "motion",
+        json!({
+            "name": "Motion",
+            "state_topic": t.state,
+            "value_template": "{{ 'ON' if value_json.motion_active else 'OFF' }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "motion",
+        }),
+    );
+    push(
+        &mut out,
+        "binary_sensor",
+        "pet_detected",
+        json!({
+            "name": "Pet Detected",
+            "state_topic": t.state,
+            "value_template": "{{ 'ON' if value_json.pet_detected else 'OFF' }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "occupancy",
+        }),
+    );
+    push(
+        &mut out,
+        "binary_sensor",
+        "pet_eating",
+        json!({
+            "name": "Pet Eating",
+            "state_topic": t.state,
+            "value_template": "{{ 'ON' if value_json.pet_eating else 'OFF' }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "occupancy",
+        }),
+    );
+    push(
+        &mut out,
+        "binary_sensor",
+        "sound_detected",
+        json!({
+            "name": "Sound Detected",
+            "state_topic": t.state,
+            "value_template": "{{ 'ON' if value_json.sound_active else 'OFF' }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "sound",
+        }),
+    );
+    push(
+        &mut out,
+        "binary_sensor",
+        "food_jam",
+        json!({
+            "name": "Food Jam",
+            "state_topic": t.state,
+            "value_template": "{{ 'ON' if value_json.food_jam else 'OFF' }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "problem",
+        }),
+    );
+    push(
+        &mut out,
+        "sensor",
+        "last_eating_duration",
+        json!({
+            "name": "Last Eating Duration",
+            "state_topic": t.state,
+            "value_template": "{{ value_json.last_eating_duration_secs }}",
+            "device_class": "duration",
+            "unit_of_measurement": "s",
+            "icon": "mdi:timer-outline",
+        }),
+    );
+    push(
+        &mut out,
+        "sensor",
+        "active_faults",
+        json!({
+            "name": "Active Faults",
+            "state_topic": t.state,
+            "value_template": "{{ value_json.active_faults }}",
+            "entity_category": "diagnostic",
+            "icon": "mdi:alert-outline",
+        }),
+    );
+    push(
+        &mut out,
+        "event",
+        "pet_visit",
+        json!({
+            "name": "Pet Visit",
+            "state_topic": t.pet_visit_event,
+            "event_types": ["eating", "presence"],
+            "icon": "mdi:cat",
+        }),
+    );
+
     out
 }
 
@@ -361,7 +466,7 @@ mod tests {
             "0.1.0",
             12,
         );
-        assert_eq!(msgs.len(), 19);
+        assert_eq!(msgs.len(), 27);
         for msg in &msgs {
             let v: Value = serde_json::from_str(&msg.payload).expect("valid discovery JSON");
             assert!(v.get("unique_id").is_some());
@@ -392,6 +497,14 @@ mod tests {
             "homeassistant/binary_sensor/pf11_aabbcc/fault_active/config",
             "homeassistant/binary_sensor/pf11_aabbcc/camera_rtsp_online/config",
             "homeassistant/event/pf11_aabbcc/feed_completed/config",
+            "homeassistant/binary_sensor/pf11_aabbcc/motion/config",
+            "homeassistant/binary_sensor/pf11_aabbcc/pet_detected/config",
+            "homeassistant/binary_sensor/pf11_aabbcc/pet_eating/config",
+            "homeassistant/binary_sensor/pf11_aabbcc/sound_detected/config",
+            "homeassistant/binary_sensor/pf11_aabbcc/food_jam/config",
+            "homeassistant/sensor/pf11_aabbcc/last_eating_duration/config",
+            "homeassistant/sensor/pf11_aabbcc/active_faults/config",
+            "homeassistant/event/pf11_aabbcc/pet_visit/config",
         ] {
             assert!(topics.contains(&required), "missing topic {required}");
         }
