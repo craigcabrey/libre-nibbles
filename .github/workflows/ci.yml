@@ -50,7 +50,7 @@ jobs:
           mkdir -p dist
           cp target/armv7-unknown-linux-musleabihf/release/libre-nibbles dist/libre-nibbles-armv7-musl
           (cd dist && sha256sum libre-nibbles-armv7-musl > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: libre-nibbles-armv7-musl
           path: |
