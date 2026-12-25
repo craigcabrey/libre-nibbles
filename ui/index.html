@@ -257,6 +257,7 @@ function fmtFault(f){if(FAULT_LABELS[f])return FAULT_LABELS[f];const m=/^fault_b
 function fmtFeedState(s){const m={idle:'Idle',feeding:'Feeding…',done:'Done',fault:'Fault'};return m[s]||(s?(s[0].toUpperCase()+s.slice(1)):'Idle');}
 function fmtSignal(dbm){if(dbm==null)return '-';if(dbm>=-55)return 'Excellent';if(dbm>=-67)return 'Good';if(dbm>=-78)return 'Fair';return 'Weak';}
 function fmtLocalFriendly(iso){const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(iso||'');if(!m)return '-';return new Date(+m[1],+m[2]-1,+m[3],+m[4],+m[5]).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
+function fmtUnixFriendly(u){const d=new Date(u*1000),now=deviceNow();const dayStart=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();const diff=Math.round((dayStart(now)-dayStart(d))/86400000);const t=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});const day=diff===0?'Today':diff===1?'Yesterday':d.toLocaleDateString([],{month:'short',day:'numeric'});return `${day}, ${t}`;}
 let meals=[];
 let maxPortions=12;
 let defaultPortions=1;
@@ -329,7 +330,12 @@ function renderStatus(data){
   const cd=data.cooldown_remaining_secs||0;
   $('cooldownText').textContent=cd>0?`Cooldown: ${cd}s remaining`:'Ready';
   $('todayPortions').textContent=s.today_portions??0;
-  $('lastFeed').textContent=s.last_feed_portions?`${s.last_feed_portions} portion(s)`:'-';
+  const lf=$('lastFeed');
+  if(s.last_feed_portions){
+    const p=`${s.last_feed_portions} portion${s.last_feed_portions===1?'':'s'}`;
+    if(s.last_feed_unix){lf.textContent=`${p} · ${fmtUnixFriendly(s.last_feed_unix)}`;lf.title=new Date(s.last_feed_unix*1000).toLocaleString();}
+    else{lf.textContent=p;lf.title='';}
+  }else{lf.textContent='-';lf.title='';}
   const dd=s.desiccant_days_remaining;
   $('desiccantDays').textContent=dd!=null?`${dd} day${dd===1?'':'s'} left`:'-';
   const fh=$('feederHealth');

@@ -318,6 +318,9 @@ impl<T: McuTransport> McuSupervisor<T> {
                             );
                             st.feed_state = "feeding".to_string();
                         }
+                        if let Err(e) = self.shared.persist().await {
+                            warn!(error = %e, "failed to persist feed state");
+                        }
                         self.shared.emit(StateEvent::FeedCompleted {
                             portions,
                             source,
@@ -612,6 +615,9 @@ impl<T: McuTransport> McuSupervisor<T> {
             });
         }
         if let Some(portions) = emit_feed_report {
+            if let Err(e) = self.shared.persist().await {
+                warn!(error = %e, "failed to persist MCU feed report state");
+            }
             self.shared.emit(StateEvent::FeedCompleted {
                 portions,
                 source: "mcu_report".to_string(),
