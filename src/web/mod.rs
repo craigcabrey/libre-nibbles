@@ -396,4 +396,68 @@ mod tests {
         assert!(seen.contains(&"connect:HomeNet".to_string()));
         assert!(seen.iter().any(|s| s.starts_with("ap:")));
     }
+
+    #[tokio::test]
+    async fn schedule_api_persists_labels_and_returns_clean_note() {
+        let state_path = std::env::temp_dir()
+            .join(format!(
+                "libre_nibbles_sched_api_test_{}.json",
+                std::process::id()
+            ))
+            .display()
+            .to_string();
+        let cfg = Config {
+            state_path: state_path.clone(),
+            ..Default::default()
+        };
+        let shared = SharedState::new(
+            Arc::new(cfg.clone()),
+            &PersistedState::from_config(&cfg),
+            LogRing::new(),
+        );
+        let mcu = spawn_mock_mcu(shared.clone());
+        let (wifi, _) = spawn_mock_wifi();
+        let app = build_router(shared, mcu, wifi);
+
+        let body = r#"{
+            "slots": [{"days_mask": 124, "hour": 7, "minute": 30, "portions": 2, "enabled": true}],
+            "labels": ["  Breakfast  "]
+        }"#;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/schedule")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/schedule")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["labels"], serde_json::json!(["Breakfast"]));
+        assert_eq!(
+            json["format_note"],
+            "Stored on the feeder MCU — runs even without Wi-Fi or AC power."
+        );
+
+        let reloaded = PersistedState::load(std::path::Path::new(&state_path), &cfg);
+        assert_eq!(reloaded.schedule_labels, vec!["Breakfast".to_string()]);
+        let _ = std::fs::remove_file(&state_path);
+    }
 }

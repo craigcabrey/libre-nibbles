@@ -102,6 +102,12 @@ impl Frame {
     pub fn time_sync_reply(payload: [u8; 8]) -> Self {
         Self::new(Command::TimeSync, payload.to_vec())
     }
+
+    /// Report Wi-Fi online status (`cmd=0x02, payload=[0x04]`), prompting the MCU
+    /// to emit its initial DP state snapshot (`0x01`, `0x04`, `0x0A`, `0x0D`, `0x0B`).
+    pub fn wifi_online() -> Self {
+        Self::new(Command::WifiStatus, vec![0x04])
+    }
 }
 
 pub fn checksum(bytes: &[u8]) -> u8 {

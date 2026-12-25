@@ -107,7 +107,8 @@ pub async fn get_schedule(State(ctx): State<AppContext>) -> impl IntoResponse {
         "raw_hex": st.meal_plan_raw_hex,
         "verified": st.meal_plan_verified,
         "slots": st.meal_plan_slots,
-        "format_note": "DP 0x01 is pass-through in tuyaapp; 5-byte slot decoding [days_mask, hour, min, portions, enabled] is tentative until verified against live MCU readback.",
+        "labels": st.schedule_labels,
+        "format_note": "Stored on the feeder MCU — runs even without Wi-Fi or AC power.",
     }))
 }
 
@@ -115,6 +116,7 @@ pub async fn get_schedule(State(ctx): State<AppContext>) -> impl IntoResponse {
 pub struct PutScheduleRequest {
     pub raw_hex: Option<String>,
     pub slots: Option<Vec<MealSlot>>,
+    pub labels: Option<Vec<String>>,
 }
 
 pub async fn put_schedule(
@@ -143,13 +145,24 @@ pub async fn put_schedule(
     };
 
     match res {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(
-                json!({ "ok": true, "message": "meal plan sent; awaiting MCU echo verification" }),
-            ),
-        )
-            .into_response(),
+        Ok(()) => {
+            if let Some(labels) = req.labels {
+                let cleaned: Vec<String> = labels
+                    .into_iter()
+                    .map(|s| s.trim().chars().take(64).collect())
+                    .collect();
+                ctx.shared.state.write().await.schedule_labels = cleaned;
+                if let Err(e) = ctx.shared.persist().await {
+                    warn!(error = %e, "failed to persist schedule labels");
+                }
+                ctx.shared.emit(StateEvent::ScheduleUpdated);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "message": "meal plan sent; awaiting MCU echo verification" })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e })),

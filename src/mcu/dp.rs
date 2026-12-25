@@ -30,6 +30,29 @@ pub const DP_BOOL_94: u8 = 0x94; // Bool
 /// Fault bitmap bit flags inside `DP 0x0D`.
 pub const FAULT_LOW_FOOD: u8 = 0x02;
 
+/// Confirmed Tuya MSB-first day-of-week bit flags for `DP 0x01` `days_mask`.
+/// Verified live on Oneisall PF11 MCU `v2.24.24`.
+#[allow(dead_code)] // Exported public protocol constants verified by unit tests.
+pub const DAY_MON: u8 = 0x40; // bit 6
+#[allow(dead_code)]
+pub const DAY_TUE: u8 = 0x20; // bit 5
+#[allow(dead_code)]
+pub const DAY_WED: u8 = 0x10; // bit 4
+#[allow(dead_code)]
+pub const DAY_THU: u8 = 0x08; // bit 3
+#[allow(dead_code)]
+pub const DAY_FRI: u8 = 0x04; // bit 2
+#[allow(dead_code)]
+pub const DAY_SAT: u8 = 0x02; // bit 1
+#[allow(dead_code)]
+pub const DAY_SUN: u8 = 0x01; // bit 0
+#[allow(dead_code)]
+pub const DAYS_ALL: u8 = 0x7F;
+#[allow(dead_code)]
+pub const DAYS_WEEKDAYS: u8 = 0x7C;
+#[allow(dead_code)]
+pub const DAYS_WEEKENDS: u8 = 0x03;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DpWireType {
     Raw = 0,
@@ -215,8 +238,9 @@ pub fn encode_dps(entries: &[DpEntry]) -> Vec<u8> {
     out
 }
 
-/// Candidate 5-byte meal plan slot `[days_mask, hour, min, portions, enabled]`.
-/// Because `tuyaapp` passes `DP 0x01` transparently, raw hex is always preserved alongside.
+/// Verified 5-byte `DP 0x01` meal plan slot `[days_mask, hour, minute, portions, enabled]`.
+/// Empirically verified live on Oneisall PF11 MCU `v2.24.24` (empty clear payload is `len=0`;
+/// MCU echoes `0x00`). `days_mask` uses Tuya MSB-first bits (`DAY_MON = 0x40` .. `DAY_SUN = 0x01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MealSlot {
     pub days_mask: u8,
@@ -378,5 +402,41 @@ mod tests {
             decode_hex(&encode_hex(&[0xde, 0xad, 0xbe, 0xef])),
             Some(vec![0xde, 0xad, 0xbe, 0xef])
         );
+    }
+
+    #[test]
+    fn day_mask_constants_match_live_tuya_msb_first() {
+        assert_eq!(DAY_MON, 0x40);
+        assert_eq!(DAY_TUE, 0x20);
+        assert_eq!(DAY_WED, 0x10);
+        assert_eq!(DAY_THU, 0x08);
+        assert_eq!(DAY_FRI, 0x04);
+        assert_eq!(DAY_SAT, 0x02);
+        assert_eq!(DAY_SUN, 0x01);
+        assert_eq!(DAYS_WEEKDAYS, 0x7C);
+        assert_eq!(
+            DAYS_WEEKDAYS,
+            DAY_MON | DAY_TUE | DAY_WED | DAY_THU | DAY_FRI
+        );
+        assert_eq!(DAYS_WEEKENDS, 0x03);
+        assert_eq!(DAYS_WEEKENDS, DAY_SAT | DAY_SUN);
+        assert_eq!(DAYS_ALL, 0x7F);
+        assert_eq!(DAYS_ALL, DAYS_WEEKDAYS | DAYS_WEEKENDS);
+    }
+
+    #[test]
+    fn meal_plan_matches_live_captured_frame() {
+        // Live captured frame from PF11 MCU v2.24.24: Mon 10:01, 1 portion, enabled.
+        let captured = decode_hex("40 0a 01 01 01").unwrap();
+        let expected = vec![MealSlot {
+            days_mask: DAY_MON,
+            hour: 10,
+            minute: 1,
+            portions: 1,
+            enabled: true,
+        }];
+        assert_eq!(decode_meal_plan(&captured), Some(expected.clone()));
+        assert_eq!(encode_meal_plan(&expected), captured);
+        assert_eq!(encode_hex(&encode_meal_plan(&expected)), "400a010101");
     }
 }

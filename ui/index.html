@@ -45,6 +45,26 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 .urlbox{display:flex;gap:6px;align-items:center;margin:6px 0}
 .urlbox input{flex:1;font-family:var(--mono);font-size:12px}
 .warnbox{background:rgba(217,119,6,.12);border:1px solid var(--warn);color:var(--warn);padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px}
+.next-meal{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:rgba(37,99,235,.09);border:1px solid rgba(37,99,235,.22);font-size:12px;margin-top:8px}
+.meal-card{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px}
+.meal-card.off{opacity:.58}
+.meal-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.meal-head input[type=text]{flex:1;min-width:130px}
+.meal-head input[type=time]{width:auto;font-weight:600}
+.meal-ctrl{display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between}
+.days{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.day-pill{width:28px;height:28px;border-radius:99px;border:1px solid var(--border);background:var(--card);color:var(--muted);font-size:11px;font-weight:700;cursor:pointer;padding:0}
+.day-pill.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.presets{display:flex;gap:4px;flex-wrap:wrap}
+.presets button{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:99px;padding:3px 8px;font-size:11px;cursor:pointer}
+.presets button.on{border-color:var(--accent);color:var(--accent)}
+.stepper{display:inline-flex;align-items:center;border:1px solid var(--border);border-radius:8px;background:var(--card);overflow:hidden}
+.stepper button{border:0;background:transparent;color:var(--text);width:28px;height:28px;font-weight:700;cursor:pointer}
+.stepper span{min-width:26px;text-align:center;font-weight:600}
+.sw{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer}
+.icon-del{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:8px;padding:5px 9px;cursor:pointer;font-size:12px}
+.icon-del:hover{color:var(--err);border-color:var(--err)}
+details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600}
 </style>
 </head>
 <body>
@@ -84,6 +104,7 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
         <div class="row"><span>Last feed</span><strong id="lastFeed">-</strong></div>
         <div class="row"><span>Desiccant remaining</span><strong id="desiccantDays">-</strong></div>
         <div class="row"><span>Fault bitmap</span><strong class="mono" id="faultBitmap">0x00</strong></div>
+        <div class="next-meal"><span>Next scheduled meal</span><strong id="nextMealOverview">No active meals</strong></div>
       </div>
       <div class="card">
         <h2>System</h2>
@@ -105,27 +126,30 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 
   <section id="tab-schedule" class="tab">
     <div class="card">
-      <h2>Meal Plan (DP 0x01)</h2>
-      <div class="warnbox" id="schedWarn">DP 0x01 is pass-through in tuyaapp. Treat decoded 5-byte slots [days_mask, hour, min, portions, enabled] as tentative until verified via MCU readback.</div>
-      <div class="row"><span>MCU readback status</span><span class="badge" id="schedVerified">unverified</span></div>
-      <div class="row"><span>Raw hex</span><span class="mono" id="schedRawHex">(none)</span></div>
-      <div style="margin-top:10px">
-        <table>
-          <thead><tr><th>Days (mask)</th><th>Time</th><th>Portions</th><th>Enabled</th><th></th></tr></thead>
-          <tbody id="schedRows"></tbody>
-        </table>
+      <div class="row" style="border-bottom:0;padding-top:0">
+        <div>
+          <h2 style="margin-bottom:2px">Meal Schedule</h2>
+          <div class="muted" id="schedNote">Stored on the feeder MCU — runs even without Wi-Fi or AC power.</div>
+        </div>
+        <span class="badge" id="schedVerified">Pending…</span>
       </div>
+      <div class="next-meal" style="margin-bottom:10px"><span>Next scheduled meal</span><strong id="nextMealSched">No active meals</strong></div>
+      <div id="mealCards"></div>
+      <div class="muted" id="emptyMeals" style="display:none;padding:10px 0">No meals scheduled yet. Add a meal below.</div>
       <div class="controls">
-        <button class="btn secondary" id="btnAddSlot">+ Add Slot</button>
-        <button class="btn" id="btnSaveSlots">Save Slots</button>
+        <button class="btn secondary" id="btnAddSlot">+ Add Meal</button>
+        <button class="btn" id="btnSaveSlots">Save Schedule</button>
       </div>
     </div>
     <div class="card">
-      <h2>Raw Hex Override</h2>
-      <textarea id="rawHexInput" rows="2" placeholder="e.g. 7f071e0201"></textarea>
-      <div class="controls">
-        <button class="btn secondary" id="btnSaveHex">Write Raw Hex</button>
-      </div>
+      <details>
+        <summary>Advanced: Raw DP 0x01 Hex</summary>
+        <div class="row" style="margin-top:8px"><span>Current hex</span><span class="mono" id="schedRawHex">(none)</span></div>
+        <textarea id="rawHexInput" rows="2" placeholder="e.g. 7f071e0201" style="margin-top:8px"></textarea>
+        <div class="controls">
+          <button class="btn secondary" id="btnSaveHex">Write Raw Hex</button>
+        </div>
+      </details>
     </div>
   </section>
 
@@ -210,13 +234,49 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 <div class="toast" id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
-let slots=[];
+const DAY_BITS=[0x40,0x20,0x10,0x08,0x04,0x02,0x01];
+const DAY_L=['M','T','W','T','F','S','S'];
+const DAY_N=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+let meals=[];
+let maxPortions=12;
+let defaultPortions=1;
+let lastLocalIso='';
 let toastTimer;
 let wifiAutoFocused=false;
 function toast(msg){const t=$('toast');t.textContent=msg;t.style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.style.display='none',3000);}
 function setBadge(el,text,cls){el.textContent=text;el.className='badge '+cls;}
 function copyEl(id){navigator.clipboard?.writeText($(id).value);toast('Copied URL');}
 function fmtUptime(s){const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return (d?d+'d ':'')+h+'h '+m+'m';}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function pad2(n){return String(n).padStart(2,'0');}
+function sortMeals(){meals.sort((a,b)=>(a.slot.hour*60+a.slot.minute)-(b.slot.hour*60+b.slot.minute));}
+function fmtTime(h,m){return new Date(2000,0,1,h,m).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});}
+function deviceNow(){
+  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(lastLocalIso||'');
+  return m?new Date(+m[1],+m[2]-1,+m[3],+m[4],+m[5]):new Date();
+}
+function computeNextMeal(){
+  const active=meals.filter(x=>x.slot.enabled&&x.slot.days_mask>0);
+  if(!active.length)return 'No active meals';
+  const now=deviceNow();
+  const baseIdx=(now.getDay()+6)%7;
+  const nowMin=now.getHours()*60+now.getMinutes();
+  for(let off=0;off<=7;off++){
+    const di=(baseIdx+off)%7,bit=DAY_BITS[di];
+    const cands=active.filter(x=>(x.slot.days_mask&bit)&&(off>0||x.slot.hour*60+x.slot.minute>nowMin));
+    if(cands.length){
+      cands.sort((a,b)=>(a.slot.hour*60+a.slot.minute)-(b.slot.hour*60+b.slot.minute));
+      const c=cands[0],sl=c.slot;
+      const day=off===0?'Today':off===1?'Tomorrow':DAY_N[di];
+      const parts=[`${day} ${fmtTime(sl.hour,sl.minute)}`];
+      if(c.label)parts.push(c.label);
+      parts.push(`${sl.portions} portion${sl.portions===1?'':'s'}`);
+      return parts.join(' · ');
+    }
+  }
+  return 'No active meals';
+}
+function updateNextMeal(){const txt=computeNextMeal();$('nextMealOverview').textContent=txt;$('nextMealSched').textContent=txt;}
 
 function switchTab(name){
   document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
@@ -251,17 +311,21 @@ function renderStatus(data){
   $('desiccantDays').textContent=`${s.desiccant_days_remaining??'-'} / ${s.desiccant_interval_days??'-'} d`;
   $('faultBitmap').textContent='0x'+(s.fault_bitmap||0).toString(16).padStart(2,'0');
   $('localTime').textContent=s.local_time_iso||'-';
+  lastLocalIso=s.local_time_iso||'';
   $('wifiRssi').textContent=s.sysinfo?.wifi_rssi_dbm!=null?s.sysinfo.wifi_rssi_dbm+' dBm':'-';
   $('uptime').textContent=fmtUptime(s.sysinfo?.uptime_secs||0);
   $('freeRam').textContent=((s.sysinfo?.mem_available_kb||0)/1024).toFixed(1)+' MB';
   $('rssKb').textContent=s.sysinfo?.rss_kb!=null?(s.sysinfo.rss_kb/1024).toFixed(2)+' MB':'-';
   $('rtspMain').value=s.camera?.main_url||'';
   $('rtspSub').value=s.camera?.sub_url||'';
-  $('feedPortions').max=s.max_portions||12;
-  if(document.activeElement!==$('setDefaultPortions'))$('setDefaultPortions').value=s.default_portions||1;
+  maxPortions=s.max_portions||12;
+  defaultPortions=s.default_portions||1;
+  $('feedPortions').max=maxPortions;
+  if(document.activeElement!==$('setDefaultPortions'))$('setDefaultPortions').value=defaultPortions;
   if(document.activeElement!==$('setCooldown'))$('setCooldown').value=s.feed_cooldown_secs??15;
   if(document.activeElement!==$('setDesiccantDays'))$('setDesiccantDays').value=s.desiccant_interval_days??30;
   $('setLed').checked=!!s.indicator_led;
+  updateNextMeal();
   if(s.wifi)renderWifi(s.wifi);
 }
 
@@ -326,37 +390,60 @@ $('btnEnterAp').onclick=async()=>{
 
 async function loadStatus(){try{renderStatus(await api('/api/v1/status'));}catch(e){}}
 async function doFeed(portions,force){
-  try{const r=await api('/api/v1/feed',{method:'POST',body:JSON.stringify({portions:Number(portions),force:!!force})});toast('Fed '+r.portions+' portion(s)');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
-loadStatus();}
+  try{const r=await api('/api/v1/feed',{method:'POST',body:JSON.stringify({portions:Number(portions),force:!!force})});toast('Fed '+r.portions+' portion(s)');loadStatus();}
   catch(e){toast('Feed failed: '+e.message);}
 }
 $('btnFeed').onclick=()=>doFeed($('feedPortions').value,$('feedForce').checked);
 $('btnFeedOne').onclick=()=>doFeed(1,$('feedForce').checked);
 
-function renderSlots(){
-  const tb=$('schedRows');tb.innerHTML='';
-  slots.forEach((sl,i)=>{
-    const tr=document.createElement('tr');
-    tr.innerHTML=`<td><input type="text" value="0x${sl.days_mask.toString(16).padStart(2,'0')}" style="width:60px" onchange="slots[${i}].days_mask=parseInt(this.value)||0"></td>`+
-      `<td><input type="number" min="0" max="23" value="${sl.hour}" style="width:54px" onchange="slots[${i}].hour=+this.value">:<input type="number" min="0" max="59" value="${sl.minute}" style="width:54px" onchange="slots[${i}].minute=+this.value"></td>`+
-      `<td><input type="number" min="1" max="12" value="${sl.portions}" style="width:58px" onchange="slots[${i}].portions=+this.value"></td>`+
-      `<td><input type="checkbox" ${sl.enabled?'checked':''} onchange="slots[${i}].enabled=this.checked"></td>`+
-      `<td><button class="btn secondary" onclick="slots.splice(${i},1);renderSlots()">X</button></td>`;
-    tb.appendChild(tr);
+function renderMeals(){
+  const box=$('mealCards');box.innerHTML='';
+  $('emptyMeals').style.display=meals.length?'none':'block';
+  meals.forEach((m,i)=>{
+    const sl=m.slot;
+    const card=document.createElement('div');
+    card.className='meal-card'+(sl.enabled?'':' off');
+    const daysHtml=DAY_BITS.map((b,di)=>`<button type="button" class="day-pill${(sl.days_mask&b)?' on':''}" title="${DAY_N[di]}" onclick="toggleDay(${i},${b})">${DAY_L[di]}</button>`).join('');
+    const ps=[[0x7f,'Every day'],[0x7c,'Weekdays'],[0x03,'Weekends']].map(([v,lbl])=>`<button type="button" class="${sl.days_mask===v?'on':''}" onclick="setDays(${i},${v})">${lbl}</button>`).join('');
+    card.innerHTML=
+      `<div class="meal-head">`+
+        `<input type="text" maxlength="64" placeholder="Meal label (e.g. Breakfast)" value="${esc(m.label)}" onchange="meals[${i}].label=this.value.trim();updateNextMeal()">`+
+        `<input type="time" value="${pad2(sl.hour)}:${pad2(sl.minute)}" onchange="setMealTime(${i},this.value)">`+
+        `<label class="sw"><input type="checkbox" ${sl.enabled?'checked':''} onchange="meals[${i}].slot.enabled=this.checked;renderMeals()"> On</label>`+
+        `<button type="button" class="icon-del" title="Delete meal" onclick="meals.splice(${i},1);renderMeals()">✕</button>`+
+      `</div>`+
+      `<div class="meal-ctrl">`+
+        `<div class="days">${daysHtml}</div>`+
+        `<div class="presets">${ps}</div>`+
+        `<div class="stepper"><button type="button" onclick="stepPortions(${i},-1)">−</button><span>${sl.portions}</span><button type="button" onclick="stepPortions(${i},1)">+</button></div>`+
+      `</div>`;
+    box.appendChild(card);
   });
+  updateNextMeal();
 }
+function toggleDay(i,bit){meals[i].slot.days_mask^=bit;renderMeals();}
+function setDays(i,mask){meals[i].slot.days_mask=mask;renderMeals();}
+function setMealTime(i,val){const [h,m]=(val||'08:00').split(':').map(Number);meals[i].slot.hour=Math.min(23,Math.max(0,h||0));meals[i].slot.minute=Math.min(59,Math.max(0,m||0));updateNextMeal();}
+function stepPortions(i,d){const n=meals[i].slot.portions+d;meals[i].slot.portions=Math.min(maxPortions,Math.max(1,n));renderMeals();}
 async function loadSchedule(){
   try{
     const d=await api('/api/v1/schedule');
-    setBadge($('schedVerified'),d.verified?'verified':'unverified',d.verified?'ok':'warn');
+    setBadge($('schedVerified'),d.verified?'Synced':'Pending…',d.verified?'ok':'warn');
+    if(d.format_note)$('schedNote').textContent=d.format_note;
     $('schedRawHex').textContent=d.raw_hex||'(none)';
     $('rawHexInput').value=d.raw_hex||'';
-    slots=d.slots||[];
-    renderSlots();
+    const labels=d.labels||[];
+    meals=(d.slots||[]).map((slot,i)=>({slot,label:labels[i]||''}));
+    sortMeals();
+    renderMeals();
   }catch(e){}
 }
-$('btnAddSlot').onclick=()=>{slots.push({days_mask:0x7f,hour:8,minute:0,portions:1,enabled:true});renderSlots();};
-$('btnSaveSlots').onclick=async()=>{try{await api('/api/v1/schedule',{method:'PUT',body:JSON.stringify({slots})});toast('Meal plan sent');loadSchedule();}catch(e){toast(e.message);}};
+$('btnAddSlot').onclick=()=>{meals.push({slot:{days_mask:0x7f,hour:8,minute:0,portions:Math.min(maxPortions,Math.max(1,defaultPortions)),enabled:true},label:''});renderMeals();};
+$('btnSaveSlots').onclick=async()=>{
+  sortMeals();
+  const payload={slots:meals.map(x=>x.slot),labels:meals.map(x=>x.label||'')};
+  try{await api('/api/v1/schedule',{method:'PUT',body:JSON.stringify(payload)});toast('Schedule saved');renderMeals();loadSchedule();}catch(e){toast(e.message);}
+};
 $('btnSaveHex').onclick=async()=>{try{await api('/api/v1/schedule',{method:'PUT',body:JSON.stringify({raw_hex:$('rawHexInput').value})});toast('Raw hex sent');loadSchedule();}catch(e){toast(e.message);}};
 
 async function loadHistory(){
@@ -397,12 +484,10 @@ $('btnSaveSettings').onclick=async()=>{
       desiccant_interval_days:+$('setDesiccantDays').value,
       indicator_led:$('setLed').checked
     })});
-    toast('Settings saved');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
-loadStatus();
+    toast('Settings saved');loadStatus();
   }catch(e){toast(e.message);}
 };
-$('btnResetDesiccant').onclick=async()=>{try{await api('/api/v1/desiccant/reset',{method:'POST'});toast('Desiccant reset');if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
-loadStatus();}catch(e){toast(e.message);}};
+$('btnResetDesiccant').onclick=async()=>{try{await api('/api/v1/desiccant/reset',{method:'POST'});toast('Desiccant reset');loadStatus();}catch(e){toast(e.message);}};
 $('btnReboot').onclick=async()=>{if(confirm('Reboot feeder?')){try{await api('/api/v1/system/reboot',{method:'POST'});toast('Rebooting...');}catch(e){toast(e.message);}}};
 $('btnSendDp').onclick=async()=>{
   try{
@@ -415,9 +500,12 @@ $('btnSendDp').onclick=async()=>{
 
 if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
 loadStatus();
+loadSchedule();
 const es=new EventSource('/api/v1/events');
-es.onmessage=()=>{if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
-loadStatus();};
+es.onmessage=ev=>{
+  try{const e=JSON.parse(ev.data);if(e.type==='schedule_updated')loadSchedule();}catch(_){}
+  loadStatus();
+};
 setInterval(loadStatus,15000);
 </script>
 </body>

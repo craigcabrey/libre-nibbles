@@ -223,6 +223,7 @@ pub struct PersistedState {
     pub today_key: String,
     pub today_portions: u32,
     pub meal_plan_raw_hex: Option<String>,
+    pub schedule_labels: Vec<String>,
 }
 
 impl Default for PersistedState {
@@ -238,6 +239,7 @@ impl Default for PersistedState {
             today_key: String::new(),
             today_portions: 0,
             meal_plan_raw_hex: None,
+            schedule_labels: Vec::new(),
         }
     }
 }
@@ -271,6 +273,7 @@ impl PersistedState {
             today_key: String::new(),
             today_portions: 0,
             meal_plan_raw_hex: None,
+            schedule_labels: Vec::new(),
         }
     }
 
@@ -400,10 +403,19 @@ host = "10.0.0.5"
             today_key: "2026-12-25".to_string(),
             today_portions: 5,
             meal_plan_raw_hex: Some("7f08000201".to_string()),
+            schedule_labels: vec!["Breakfast".to_string()],
         };
         st.save_atomic(&path).unwrap();
         let loaded = PersistedState::load(&path, &Config::default());
         assert_eq!(loaded, st);
+
+        // Legacy state.json without schedule_labels defaults to empty Vec.
+        let legacy_json = r#"{"default_portions":2,"indicator_led":true,"feed_cooldown_secs":15,"desiccant_interval_days":30,"desiccant_reset_unix":0,"last_feed_unix":null,"last_feed_portions":null,"today_key":"","today_portions":0,"meal_plan_raw_hex":null}"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy = PersistedState::load(&path, &Config::default());
+        assert_eq!(legacy.default_portions, 2);
+        assert!(legacy.schedule_labels.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

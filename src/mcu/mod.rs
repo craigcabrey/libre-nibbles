@@ -77,7 +77,6 @@ pub enum McuCommand {
     QueryAll {
         reply: oneshot::Sender<Result<(), String>>,
     },
-    #[allow(dead_code)] // Reserved for Phase 2 manual MCU clock sync.
     SyncTimeNow {
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -184,7 +183,6 @@ impl CommandHandle {
             .map_err(|_| "MCU supervisor dropped reply".to_string())?
     }
 
-    #[allow(dead_code)] // Reserved for Phase 2 manual MCU clock sync.
     pub async fn sync_time_now(&self) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -231,6 +229,7 @@ impl<T: McuTransport> McuSupervisor<T> {
             Frame::init(),
             Frame::dp_query_all(),
             self.build_time_sync_frame(),
+            Frame::wifi_online(),
         ];
         for frame in frames {
             if let Err(e) = self.transport.send_frame(&frame).await {
@@ -493,7 +492,13 @@ impl<T: McuTransport> McuSupervisor<T> {
 
                 match dp.id {
                     DP_MEAL_PLAN => {
+                        let is_empty_clear_echo = dp.value == [0x00]
+                            && matches!(self.pending_meal_plan_echo.as_deref(), Some(&[]));
                         let verified = match self.pending_meal_plan_echo.as_ref() {
+                            Some(_) if is_empty_clear_echo => {
+                                self.pending_meal_plan_echo = None;
+                                true
+                            }
                             Some(expected) if expected == &dp.value => {
                                 self.pending_meal_plan_echo = None;
                                 true
@@ -503,8 +508,11 @@ impl<T: McuTransport> McuSupervisor<T> {
                         };
                         st.meal_plan_raw_hex = Some(hex);
                         st.meal_plan_verified = verified;
-                        st.meal_plan_slots =
-                            mcu_dp::decode_meal_plan(&dp.value).unwrap_or_default();
+                        st.meal_plan_slots = if is_empty_clear_echo {
+                            Vec::new()
+                        } else {
+                            mcu_dp::decode_meal_plan(&dp.value).unwrap_or_default()
+                        };
                         emit_schedule = true;
                     }
                     DP_FEED_STATE => {
@@ -730,6 +738,88 @@ mod tests {
         ));
 
         drop(handle);
+        let _ = task.await;
+        let _ = std::fs::remove_file(&cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn startup_sends_wifi_online_and_verifies_empty_clear_echo() {
+        let cfg = Config {
+            state_path: std::env::temp_dir()
+                .join(format!(
+                    "libre_nibbles_mcu_clear_test_{}.json",
+                    std::process::id()
+                ))
+                .display()
+                .to_string(),
+            ..Default::default()
+        };
+
+        let shared = SharedState::new(
+            Arc::new(cfg.clone()),
+            &PersistedState::from_config(&cfg),
+            LogRing::new(),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mock = MockTransport {
+            sent: sent.clone(),
+            incoming: in_rx,
+        };
+        let handle = CommandHandle::new(cmd_tx);
+        let sup = McuSupervisor::new(mock, shared.clone(), cmd_rx);
+        let task = tokio::spawn(sup.run());
+
+        // Wait briefly for startup frames to be dispatched.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let frames = sent.lock().unwrap();
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f.cmd == Command::WifiStatus && f.payload == vec![0x04]),
+                "expected cmd=0x02 [0x04] wifi_online frame during startup"
+            );
+        }
+
+        // Write an empty meal plan (clear).
+        handle.write_meal_plan_slots(vec![]).await.unwrap();
+        assert!(!shared.state.read().await.meal_plan_verified);
+
+        // MCU echoes DP 0x01 = [0x00] to confirm empty clear.
+        let echo_dp = DpEntry::raw(DP_MEAL_PLAN, vec![0x00]);
+        in_tx
+            .send(Frame::new(Command::DpStatus, echo_dp.encode()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let st = shared.state.read().await;
+            assert!(st.meal_plan_verified);
+            assert!(st.meal_plan_slots.is_empty());
+        }
+
+        // Writing a non-empty slot then receiving [0x00] must NOT mark verified.
+        handle
+            .write_meal_plan_slots(vec![MealSlot {
+                days_mask: mcu_dp::DAY_MON,
+                hour: 10,
+                minute: 1,
+                portions: 1,
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+        in_tx
+            .send(Frame::new(Command::DpStatus, echo_dp.encode()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!shared.state.read().await.meal_plan_verified);
+
+        drop(handle);
+        drop(in_tx);
         let _ = task.await;
         let _ = std::fs::remove_file(&cfg.state_path);
     }

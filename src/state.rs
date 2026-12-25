@@ -232,6 +232,7 @@ pub struct FeederState {
     pub meal_plan_raw_hex: Option<String>,
     pub meal_plan_verified: bool,
     pub meal_plan_slots: Vec<MealSlot>,
+    pub schedule_labels: Vec<String>,
     pub raw_dps: BTreeMap<u8, RawDpRecord>,
     pub history: VecDeque<FeedHistoryEntry>,
     pub sysinfo: SysInfo,
@@ -303,6 +304,7 @@ impl FeederState {
             meal_plan_raw_hex: persisted.meal_plan_raw_hex.clone(),
             meal_plan_verified: false,
             meal_plan_slots,
+            schedule_labels: persisted.schedule_labels.clone(),
             raw_dps: BTreeMap::new(),
             history: VecDeque::with_capacity(MAX_HISTORY_ENTRIES),
             sysinfo: info,
@@ -336,6 +338,7 @@ impl FeederState {
             today_key: self.today_key.clone(),
             today_portions: self.today_portions,
             meal_plan_raw_hex: self.meal_plan_raw_hex.clone(),
+            schedule_labels: self.schedule_labels.clone(),
         }
     }
 

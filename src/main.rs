@@ -115,8 +115,12 @@ async fn main() {
     let persisted = PersistedState::load(&cfg.state_path(), &cfg);
     let shared = SharedState::new(cfg.clone(), &persisted, logs);
 
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let mcu_handle = CommandHandle::new(cmd_tx);
+
     // Boot-time SNTP sync (tries local gateway first, then IP-based fallbacks).
     let ntp_shared = shared.clone();
+    let ntp_mcu = mcu_handle.clone();
     tokio::spawn(async move {
         let servers = ntp_shared.config.effective_ntp_servers();
         let mut interval = tokio::time::interval(Duration::from_secs(
@@ -127,7 +131,15 @@ async fn main() {
             match ntp::sync_any(&servers, ntp_shared.config.ntp_port).await {
                 Ok((server, ts)) => {
                     info!(server = %server, unix_secs = ts, "SNTP sync complete");
-                    ntp_shared.state.write().await.ntp_last_sync_unix = Some(ts);
+                    {
+                        let mut st = ntp_shared.state.write().await;
+                        st.ntp_last_sync_unix = Some(ts);
+                        st.refresh_sysinfo(ntp_shared.config.rtsp_port, &ntp_shared.tz);
+                    }
+                    ntp_shared.emit(StateEvent::StateUpdated);
+                    if let Err(e) = ntp_mcu.sync_time_now().await {
+                        warn!(error = %e, "failed to push synced time to MCU");
+                    }
                 }
                 Err(e) => warn!(error = %e, "SNTP sync failed"),
             }
@@ -148,9 +160,6 @@ async fn main() {
             sys_shared.emit(StateEvent::StateUpdated);
         }
     });
-
-    let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    let mcu_handle = CommandHandle::new(cmd_tx);
 
     let (wifi_tx, wifi_rx) = mpsc::channel(16);
     let wifi_handle = wifi::WifiHandle::new(wifi_tx);
