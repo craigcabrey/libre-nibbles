@@ -18,15 +18,17 @@ flowchart LR
 
 ## Features & Footprint
 
-- **Local-only control**: Manual feed (with cooldown & max-portion guards), status LED toggle, desiccant replacement tracker, meal-plan DP read/write, raw DP inspector, live SSE event stream, and in-memory log ring.
-- **Home Assistant native**: Publishes 19 MQTT Auto-Discovery entities (buttons, number, switch, sensors, binary sensors, and `feed_completed` event). Strictly ignores retained command messages to prevent unintended feeds on reconnect.
-- **No zoneinfo required**: Built-in SNTP v4 client and pure-Rust POSIX TZ/DST parser (`UTC0`, `PST8PDT,M3.2.0,M11.1.0`, etc.) to answer MCU clock sync requests accurately.
+- **Local-only control**: Manual feed (with cooldown & max-portion guards), status LED toggle, desiccant replacement tracker, verified `DP 0x01` meal-plan scheduler with meal cards & labels, raw DP inspector, live SSE event stream, and in-memory log ring.
+- **Safety-critical schedule persistence**: Treats `/ext/etc/libre-nibbles/state.json` as the authoritative desired schedule. If the MCU loses power without backup batteries and reports an empty `DP 0x01`, `libre-nibbles` refuses to overwrite the saved plan and automatically re-pushes it until echo-verified.
+- **Home Assistant native**: Publishes 27 MQTT Auto-Discovery entities (buttons, number, switch, sensors, binary sensors including on-device NPU pet/eating/motion/sound detection and named `DP 0x0D` faults, plus `feed_completed` and `pet_visit` events). Strictly ignores retained command messages to prevent unintended feeds on reconnect.
+- **Health & supervision**: Exposes `GET /health` & `GET /healthz` (`200`/`503`) plus a zero-dependency `--health-check [--port PORT] [--timeout SECS] [--strict]` CLI probe for BusyBox watchdogs without `curl`/`wget`.
+- **No zoneinfo required**: Built-in SNTP v4 client with fast boot retry (`5s → 10s → 15s → 30s` cap until first sync) and pure-Rust POSIX TZ/DST parser (`UTC0`, `PST8PDT,M3.2.0,M11.1.0`, etc.) to answer MCU clock sync requests accurately.
 - **Rescue AP captive portal**: Falls back to an open setup network (`libre-nibbles-<LAST4_MAC>`) with built-in DNS/HTTP captive-portal redirection when Wi-Fi credentials are missing, unreachable, or triggered by the physical reset button.
 - **Measured embedded footprint**:
-  - Static ARMv7 musl binary: **~1.35 MB** uncompressed (hard CI budget: 2.5 MB)
-  - Compressed (`xz -9`): **~552 KB**
-  - Runtime RSS: **~1.5 MB** `VmRSS`
-  - Embedded Web UI: **~6.6 KB** gzipped (`ui/index.html` compiled into the binary via `build.rs`)
+  - Static ARMv7 musl binary: **~1.49 MB** uncompressed (hard CI budget: 2.5 MB)
+  - Compressed (`xz -9`): **~589 KB**
+  - Runtime RSS: **~2.0 MB** `VmRSS`
+  - Embedded Web UI: **~8.9 KB** gzipped (`ui/index.html` compiled into the binary via `build.rs`)
 
 ## Hardware Prerequisites
 
@@ -57,13 +59,17 @@ The build script compiles with `opt-level = "z"`, LTO, `panic = "abort"`, and `s
 
 Copy [`deploy/libre-nibbles.toml.example`](deploy/libre-nibbles.toml.example) to `/ext/etc/libre-nibbles/config.toml` and adjust `posix_tz`, `ntp_servers`, and `[mqtt]` settings as needed.
 
-### Hybrid Boot Resolution
+### Hybrid Boot Resolution & `mtd4` Packaging
 
-Both [`deploy/boot.sh`](deploy/boot.sh) and [`deploy/wifi_watchdog.sh`](deploy/wifi_watchdog.sh) resolve the binary in priority order, making iteration safe without constantly rewriting SquashFS:
+[`deploy/wifi_watchdog.sh`](deploy/wifi_watchdog.sh) runs a safety-critical SD-first boot with health-checked fallback so experimental builds on an SD card can never break scheduled feeding:
 
-1. `/tmp/libre-nibbles` — ephemeral dev override
-2. `/mnt/s0/libre-nibbles` — SD card binary (copied to `/tmp` on boot)
-3. `/fm/bin/libre-nibbles` — production SquashFS binary
+1. `/mnt/s0/libre-nibbles` — SD card candidate (copied to `/tmp/libre-nibbles` so ejecting the card never causes `SIGBUS`), probed for `20s` using the trusted baked-in flash binary's `--health-check`. If it fails startup or 3 consecutive runtime checks (`45s`), its MD5 is quarantined in `/tmp/libre-nibbles.sd_bad` and the watchdog falls back immediately.
+2. `/fm/usr/bin/libre-nibbles` — baked-in SquashFS fallback built with [`deploy/pack-cusfm.sh`](deploy/pack-cusfm.sh) (removes `tuyaapp`, `networksapp`, `p2papp`, `guide`; repacks `-comp xz -b 65536`) and flashed via [`deploy/flash-mtd4.sh`](deploy/flash-mtd4.sh) (RAM-only BusyBox flasher with `umount /fm` abort safety gate).
+
+### Testing & Verification
+
+- Unit tests: `cargo test` (49 tests covering framing, DP codec, schedule reconciliation, POSIX TZ/SNTP, captive portal DNS, MQTT discovery, alarm listener, health probe)
+- Hardware & integration scenarios (things unit tests can't cover): see [`docs/hardware-test-matrix.md`](docs/hardware-test-matrix.md)
 
 ### Development Deploy Helper
 
@@ -92,9 +98,10 @@ Set `wifi.ap_passphrase` (8–63 characters) in `config.toml` if you prefer WPA2
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` | Embedded gzipped single-page web UI |
+| `GET` | `/health`, `/healthz` | Health & readiness JSON (`200` healthy / `503` degraded), including `binary_source`, `sd_fallback_active`, `faults`, and `checks.schedule_verified` |
 | `GET` | `/api/v1/status` | Full device state and active feed cooldown |
 | `POST` | `/api/v1/feed` | Dispense portions (`{"portions": 1, "force": false}`); returns `429` during cooldown |
-| `GET` / `PUT` | `/api/v1/schedule` | Read or write `DP 0x01` meal plan (`raw_hex` or tentative 5-byte `slots`) |
+| `GET` / `PUT` | `/api/v1/schedule` | Read or write `DP 0x01` meal plan (`raw_hex` or verified 5-byte `slots` + optional `labels`) |
 | `PATCH` | `/api/v1/settings` | Update `default_portions`, `indicator_led`, `feed_cooldown_secs`, `desiccant_interval_days` |
 | `POST` | `/api/v1/desiccant/reset` | Reset desiccant replacement timer |
 | `GET` | `/api/v1/history` | Recent feed history (newest first) |
@@ -114,9 +121,9 @@ With `[mqtt] enabled = true`, `libre-nibbles` publishes retained discovery paylo
 - **Buttons**: `feed_now`, `feed_one`, `reset_desiccant`, `reboot`
 - **Number**: `default_portions` (`1..=max_portions`)
 - **Switch**: `indicator_led`
-- **Sensors**: `feed_state`, `today_portions`, `last_feed_portions`, `last_feed_time`, `desiccant_days_remaining`, `fault_code`, `wifi_rssi`, `uptime`, `free_ram`
-- **Binary sensors**: `low_food`, `fault_active`, `camera_rtsp_online`
-- **Event**: `feed_completed`
+- **Sensors**: `feed_state`, `today_portions`, `last_feed_portions`, `last_feed_time`, `last_eating_duration`, `desiccant_days_remaining`, `fault_code`, `active_faults`, `wifi_rssi`, `uptime`, `free_ram`
+- **Binary sensors**: `low_food`, `food_jam`, `fault_active`, `camera_rtsp_online`, `motion`, `pet_detected`, `pet_eating`, `sound_detected`
+- **Events**: `feed_completed`, `pet_visit`
 
 All command topics (`<prefix>/<device_id>/cmd/...`) ignore messages with `retain = true`. Birth messages on `<discovery_prefix>/status` trigger automatic discovery republication.
 
@@ -136,10 +143,10 @@ Confirmed Data Points (TLV `[id:u8, type:u8, len_hi:u8, len_lo:u8, value:len]`):
 
 | DP ID | Type | Meaning |
 | :--- | :--- | :--- |
-| `0x01` | Raw | Meal plan schedule (tentative 5-byte slots `[days_mask, hour, min, portions, enabled]`) |
+| `0x01` | Raw | Meal plan schedule: 5 bytes/slot `[days_mask, hour, min, portions, enabled]`, Tuya MSB-first (`Mon=0x40`..`Sun=0x01`, `0x7F`=daily; clear `len=0` echoes `0x00`) |
 | `0x03` | Value (`u32` BE) | Manual feed portion count |
 | `0x04` | Enum (`u8`) | Feed state (`0` idle, `1` feeding, `2` done, `3` fault) |
-| `0x0D` | Bitmap (`u8`) | Fault flags (`0x02` = low food) |
+| `0x0D` | Bitmap (`u8`) | Fault flags (`0x01` `food_jam`, `0x02` `low_food`, `0x04` `food_empty`, `0x08` `motor_or_battery_fault`, `0x10` `lid_or_power_fault`) |
 | `0x0E` | Value (`u32` BE) | Feed report |
 | `0x11` | Bool (`u8`) | Status indicator LED |
 | `0x71` | Value (`u32` BE) | Play meal-call audio |
