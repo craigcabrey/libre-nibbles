@@ -160,6 +160,7 @@ pub fn detect_local_ip() -> Option<String> {
 
 pub const BINARY_SOURCE_PATH: &str = "/tmp/libre-nibbles.source";
 pub const SD_FALLBACK_FLAG_PATH: &str = "/tmp/libre-nibbles.sd_bad";
+pub const SD_ERROR_PATH: &str = "/tmp/libre-nibbles.sd_error";
 
 pub fn read_binary_source() -> String {
     fs::read_to_string(BINARY_SOURCE_PATH)
@@ -178,6 +179,14 @@ pub fn parse_binary_source(raw: &str) -> Option<String> {
 
 pub fn read_sd_fallback_active() -> bool {
     std::path::Path::new(SD_FALLBACK_FLAG_PATH).exists()
+}
+
+#[allow(dead_code)] // Consumed by update status API in upcoming tasks.
+pub fn read_sd_error() -> Option<String> {
+    fs::read_to_string(SD_ERROR_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn probe_rtsp_tcp(port: u16) -> bool {

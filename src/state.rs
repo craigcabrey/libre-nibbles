@@ -223,6 +223,8 @@ pub enum StateEvent {
         duration_secs: u32,
         ts_unix: u64,
     },
+    #[allow(dead_code)] // Emitted by UpdateManager and forwarded as SSE event in upcoming tasks.
+    UpdateProgress(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
