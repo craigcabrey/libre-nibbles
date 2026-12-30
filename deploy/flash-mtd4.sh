@@ -80,20 +80,47 @@ kill_by_cmdline "wifi_watchdog" KILL
 for proc in libre-nibbles sepcamera cmd_serverd wpa_supplicant udhcpc hostapd udhcpd tuyaapp networksapp p2papp guide daemon.sh; do
     killall -9 "$proc" 2>/dev/null || true
 done
+sleep 1
+
+# Sweep any remaining processes holding /fm, /sgsys, or /sgusr open BEFORE unloading kernel modules.
+kill_fm_holders
+ifconfig wlan0 down 2>/dev/null || true
+umount /mnt/s0 2>/dev/null || true
+sleep 1
 
 # Unload kernel modules referencing /sgsys before unmounting /fm (matching stock update.sh).
 if [ -x /sgsys/custom/sh/unload_driver.sh ]; then
     /sgsys/custom/sh/unload_driver.sh >> "$LOG" 2>&1 || true
 fi
 
-# Sweep any remaining processes holding /fm, /sgsys, or /sgusr open.
-kill_fm_holders
-sleep 1
+# Direct BusyBox rmmod fallback in case modprobe -r left any module loaded.
+for pass in 1 2 3; do
+    any_mod=0
+    for mod in aic_btusb aic8800_fdrv aic_load_fw drv_ss_gc2083_nopwm_mipi mi_debug mi_ipu mi_vdisp mi_venc mi_shadow mi_ao mi_ai mi_ive mi_scl mi_rgn mi_isp mi_vif mi_aio mi_dummy mi_sensor mi_sys mi_common; do
+        if lsmod 2>/dev/null | grep -q "^$mod "; then
+            any_mod=1
+            rmmod "$mod" >> "$LOG" 2>&1 || true
+        fi
+    done
+    [ "$any_mod" -eq 0 ] && break
+    sleep 1
+done
 
+# Final sweep of any remaining /fm holders and drop page caches.
+kill_fm_holders
 echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 sleep 1
 
-if ! umount /fm >> "$LOG" 2>&1; then
+UNMOUNTED=0
+for try in 1 2 3; do
+    if umount /fm >> "$LOG" 2>&1; then
+        UNMOUNTED=1
+        break
+    fi
+    sleep 1
+done
+
+if [ "$UNMOUNTED" -ne 1 ]; then
     echo "Remaining /fm holders:" >> "$LOG"
     for p in /proc/[0-9]*; do
         pid="${p#/proc/}"
@@ -103,6 +130,8 @@ if ! umount /fm >> "$LOG" 2>&1; then
             echo "  PID=$pid CMD=$(cat "$p/cmdline" 2>/dev/null | sed 's/\x00/ /g')" >> "$LOG"
         fi
     done
+    echo "Remaining loaded modules:" >> "$LOG"
+    lsmod >> "$LOG" 2>&1 || true
     echo "ABORT: umount /fm failed; mtd4 untouched" >> "$LOG"
     sync
     /sbin/reboot
