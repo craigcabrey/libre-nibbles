@@ -194,6 +194,26 @@ Set `wifi.ap_passphrase` (8–63 characters) in `config.toml` if you prefer WPA2
 | `POST` | `/api/v1/wifi/scan` | Trigger a Wi-Fi scan |
 | `POST` | `/api/v1/wifi/connect` | Validate and connect to a Wi-Fi network (`{"ssid": "...", "psk": "..."}`) |
 | `POST` | `/api/v1/wifi/ap-mode` | Manually enter Rescue AP mode |
+| `GET` | `/api/v1/update/status` | Update, microSD health, backup, root integrity, soak, and job status |
+| `POST` | `/api/v1/update/sd/mount` | Safe explicit mount attempt if microSD is `unmounted` |
+| `POST` | `/api/v1/update/backup` | Create & read-back verify full-flash SD backup + `mf_repair/repair.sh.disabled` |
+| `GET` | `/api/v1/update/backup/download` | Stream latest verified backup directory as `.tar` |
+| `POST` | `/api/v1/update/stage` | Upload & verify raw ARMv7 `libre-nibbles` binary to SD staging |
+| `POST` | `/api/v1/update/apply` | Atomically activate staged SD binary with watchdog health gate |
+| `POST` | `/api/v1/update/rollback` | Revert to `prev_sd` or immutable built-in `flash` |
+| `POST` | `/api/v1/update/quarantine/clear` | Clear one or all SHA-256 hashes from `sd_quarantine.txt` |
+| `POST` | `/api/v1/update/tools` | Upload & verify static ARMv7 `unsquashfs`/`mksquashfs` to SD |
+| `POST` | `/api/v1/update/promote` | Tier 2 gated on-device `mtd4` repack, verify, arm recovery, flash |
+| `POST` | `/api/v1/update/promote/upload` | Manual `mtd4.bin` upload fallback through identical gates |
+
+## Software Updates & Releases
+
+`libre-nibbles` supports **manual-only, two-tier** updates that work on **WAN-blocked** feeders (zero outbound internet calls from the daemon; your browser checks GitHub Releases and uploads over LAN, or you can upload artifacts offline):
+
+- **Tier 1 (Routine SD updates)**: Stages, verifies (SHA-256 + static ARM32 ELF + RAM dry-run), and runs the new binary from microSD (`/mnt/s0/libre-nibbles`) with persistent `/ext` quarantine and automatic fallback to immutable built-in flash (`/fm/usr/bin/libre-nibbles`).
+- **Tier 2 (Built-in flash promotion)**: After 8 preflight gates and a verified full-flash SD backup, repacks `mtd4` (`CUSFM`) on-device using static `squashfs-tools` staged on SD (or accepts a manually uploaded `mtd4.bin`), verifies in RAM, arms `mf_repair/repair.sh`, and flashes safely without touching `mtd0..mtd3` or `/ext`.
+
+See the full end-to-end runbook in [`docs/releasing-and-upgrading.md`](docs/releasing-and-upgrading.md).
 
 ## Home Assistant MQTT Auto-Discovery
 
