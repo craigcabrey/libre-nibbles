@@ -18,14 +18,23 @@ REPAIR_DISABLED=/mnt/s0/mf_repair/repair.sh.disabled
 
 mkdir -p /ext/etc/libre-nibbles
 
+disarm_repair() {
+    if [ -f "$REPAIR_ARMED" ]; then
+        mv -f "$REPAIR_ARMED" "$REPAIR_DISABLED" 2>/dev/null || true
+    fi
+}
+
 abort_pre_stop() {
+    disarm_repair
+    write_last_flash_aborted "$1"
     echo "ABORT: $1" >> "$LOG"
     echo "ABORT: $1" >&2
+    sync
     exit 1
 }
 
 write_last_flash_aborted() {
-    detail="$1"
+    detail="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     now_unix="$(date +%s 2>/dev/null || echo 0)"
     case "$now_unix" in
         *[!0-9]*|"") now_unix=0 ;;
@@ -184,9 +193,7 @@ if [ "$UNMOUNTED" -ne 1 ]; then
     done
     echo "Remaining loaded modules:" >> "$LOG"
     lsmod >> "$LOG" 2>&1 || true
-    if [ -f "$REPAIR_ARMED" ]; then
-        mv -f "$REPAIR_ARMED" "$REPAIR_DISABLED" 2>/dev/null || true
-    fi
+    disarm_repair
     write_last_flash_aborted "umount /fm failed; mtd4 untouched"
     echo "ABORT: umount /fm failed; mtd4 untouched" >> "$LOG"
     sync
