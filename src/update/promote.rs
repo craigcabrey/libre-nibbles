@@ -278,6 +278,24 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
     })
 }
 
+fn extract_version_token(output: &str) -> Option<String> {
+    let mut parts = output.split_whitespace();
+    let first = parts.next()?;
+    if first == "libre-nibbles" {
+        parts.next().map(str::to_string)
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn version_matches(output: &str, want: &str) -> bool {
+    let want = want.trim();
+    if want.is_empty() {
+        return false;
+    }
+    extract_version_token(output).as_deref() == Some(want)
+}
+
 fn probe_binary(path: &Path) -> Result<Option<String>, String> {
     let mut ver_cmd = Command::new(path);
     ver_cmd.arg("--version");
@@ -565,7 +583,7 @@ pub(crate) async fn stage_binary_inner(
             let detected = probe_binary(tmp_stage)?;
             if let Some(ref want) = target_ver {
                 let got = detected.as_deref().unwrap_or("");
-                if !got.contains(want.as_str()) {
+                if !version_matches(got, want) {
                     return Err(format!(
                         "version mismatch: expected '{want}', probe returned '{got}'"
                     ));
@@ -930,11 +948,11 @@ fn verify_mtd4_image_with_unsquashfs(
     unsquashfs_bin: Option<&Path>,
     expected_bin_sha: Option<&str>,
     expected_version: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     verify_squashfs_v4_xz_file(mtd4_path)?;
 
     let Some(unsquashfs) = unsquashfs_bin else {
-        return Ok(());
+        return Ok(None);
     };
 
     let mut list_cmd = Command::new(unsquashfs);
@@ -962,7 +980,7 @@ fn verify_mtd4_image_with_unsquashfs(
 
     let extract_dir = Path::new(TMP_EXTRACT_DIR);
     let _ = fs::remove_dir_all(extract_dir);
-    let extract_res = (|| -> Result<(), String> {
+    let extract_res = (|| -> Result<Option<String>, String> {
         let mut ext_cmd = Command::new(unsquashfs);
         ext_cmd
             .args(["-f", "-d"])
@@ -996,16 +1014,16 @@ fn verify_mtd4_image_with_unsquashfs(
                 ver_out.status
             ));
         }
+        let got = String::from_utf8_lossy(&ver_out.stdout);
         if let Some(want_ver) = expected_version {
-            let got = String::from_utf8_lossy(&ver_out.stdout);
-            if !got.contains(want_ver) {
+            if !version_matches(&got, want_ver) {
                 return Err(format!(
                     "extracted binary version mismatch: expected '{want_ver}', got '{}'",
                     got.trim()
                 ));
             }
         }
-        Ok(())
+        Ok(extract_version_token(&got))
     })();
     let _ = fs::remove_dir_all(extract_dir);
     extract_res
@@ -1039,6 +1057,7 @@ fn save_flash_status(paths: &UpdatePaths, status: &FlashStatus) -> Result<(), St
 fn stage_ram_arm_and_launch_flash(
     paths: &UpdatePaths,
     staged_mtd4: &Path,
+    tmp_mtd4: &Path,
     expected_mtd4_sha: &str,
     target_version: Option<String>,
 ) -> Result<FlashStatus, (u16, String)> {
@@ -1049,7 +1068,6 @@ fn stage_ram_arm_and_launch_flash(
         )
     })?;
 
-    let tmp_mtd4 = Path::new(TMP_MTD4_PATH);
     let ram_sha = copy_file_fsync_readback(staged_mtd4, tmp_mtd4)
         .map_err(|e| (503, format!("failed copying mtd4 image to RAM: {e}")))?;
     if ram_sha != expected_mtd4_sha {
@@ -1090,19 +1108,25 @@ fn stage_ram_arm_and_launch_flash(
     let launch = Command::new("sh")
         .args([
             "-c",
-            "(sh \"$1\" \"$2\" \"$3\" </dev/null >>\"$4\" 2>&1 &)",
+            "(sh \"$1\" \"$2\" \"$3\" \"$4\" </dev/null >>\"$5\" 2>&1 &)",
             "_",
             &script_path.display().to_string(),
             &tmp_mtd4.display().to_string(),
             &md5_hex,
+            expected_mtd4_sha,
             &log_path,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status();
 
-    if let Err(e) = launch {
+    let launch_err = match launch {
+        Ok(exit) if exit.success() => None,
+        Ok(exit) => Some(format!("flash-mtd4.sh launcher exited with {exit}")),
+        Err(e) => Some(format!("failed spawning flash-mtd4.sh: {e}")),
+    };
+    if let Some(detail) = launch_err {
         let _ = disarm_repair_script(paths);
         let _ = fs::remove_file(tmp_mtd4);
         let failed = FlashStatus {
@@ -1110,10 +1134,10 @@ fn stage_ram_arm_and_launch_flash(
             target_version: status.target_version.clone(),
             target_sha256: status.target_sha256.clone(),
             updated_at_unix: ntp::now_unix_secs(),
-            detail: Some(format!("failed spawning flash-mtd4.sh: {e}")),
+            detail: Some(detail.clone()),
         };
         let _ = save_flash_status(paths, &failed);
-        return Err((500, format!("failed spawning flash-mtd4.sh: {e}")));
+        return Err((500, detail));
     }
 
     Ok(status)
@@ -1123,6 +1147,7 @@ async fn check_promote_preflight(
     mgr: &UpdateManager,
     confirm: bool,
     allow_short_soak: bool,
+    mem_available_kb: u64,
 ) -> Result<(), (u16, String)> {
     if !confirm {
         return Err((412, "promotion requires explicit confirm=true".to_string()));
@@ -1135,14 +1160,13 @@ async fn check_promote_preflight(
     };
     let update_state = UpdateState::load(&paths.update_state);
     let soak_secs = current_soak_secs(&update_state, &binary_source);
-    let mem_kb = sysinfo::read_meminfo().2;
     let readiness = evaluate_promote_gates(
         paths,
         &binary_source,
         sd_fallback_active,
         strict_healthy,
         soak_secs,
-        mem_kb,
+        mem_available_kb,
         allow_short_soak,
     );
     if !readiness.ready {
@@ -1176,7 +1200,7 @@ pub async fn promote_on_device(
         )
     })?;
 
-    check_promote_preflight(mgr, confirm, allow_short_soak).await?;
+    check_promote_preflight(mgr, confirm, allow_short_soak, sysinfo::read_meminfo().2).await?;
 
     let paths = mgr.paths().clone();
     let unsquashfs = paths.sd_tools_dir.join("unsquashfs");
@@ -1329,7 +1353,13 @@ pub async fn promote_on_device(
             "flashing",
             Some("staging in RAM and launching flash-mtd4.sh".to_string()),
         );
-        stage_ram_arm_and_launch_flash(&paths, &staged_mtd4, &mtd4_sha, Some(active_version))
+        stage_ram_arm_and_launch_flash(
+            &paths,
+            &staged_mtd4,
+            Path::new(TMP_MTD4_PATH),
+            &mtd4_sha,
+            Some(active_version),
+        )
     })
     .await
     .map_err(|e| (500, format!("promote task panicked: {e}")))?;
@@ -1348,6 +1378,27 @@ pub async fn promote_uploaded_mtd4(
     confirm: bool,
     allow_short_soak: bool,
 ) -> Result<FlashStatus, (u16, String)> {
+    promote_uploaded_mtd4_inner(
+        mgr,
+        data,
+        expected_sha256,
+        confirm,
+        allow_short_soak,
+        sysinfo::read_meminfo().2,
+        Path::new(TMP_MTD4_PATH),
+    )
+    .await
+}
+
+pub(crate) async fn promote_uploaded_mtd4_inner(
+    mgr: &UpdateManager,
+    data: &[u8],
+    expected_sha256: &str,
+    confirm: bool,
+    allow_short_soak: bool,
+    mem_available_kb: u64,
+    tmp_mtd4_path: &Path,
+) -> Result<FlashStatus, (u16, String)> {
     let _guard = mgr.try_lock().ok_or_else(|| {
         (
             409,
@@ -1355,7 +1406,7 @@ pub async fn promote_uploaded_mtd4(
         )
     })?;
 
-    check_promote_preflight(mgr, confirm, allow_short_soak).await?;
+    check_promote_preflight(mgr, confirm, allow_short_soak, mem_available_kb).await?;
 
     let expected = normalize_sha256_hex(expected_sha256).map_err(|e| (400, e))?;
     if data.len() > MTD4_MAX_BYTES {
@@ -1386,10 +1437,7 @@ pub async fn promote_uploaded_mtd4(
 
     let paths = mgr.paths().clone();
     let payload = data.to_vec();
-    let active_version = {
-        let st = mgr.shared().state.read().await;
-        st.firmware_version.clone()
-    };
+    let tmp_mtd4 = tmp_mtd4_path.to_path_buf();
 
     mgr.set_job(
         "promote_upload",
@@ -1413,18 +1461,20 @@ pub async fn promote_uploaded_mtd4(
         } else {
             None
         };
-        if let Err(e) = verify_mtd4_image_with_unsquashfs(&staged_mtd4, unsquashfs_opt, None, None)
-        {
-            let _ = fs::remove_file(&staged_mtd4);
-            return Err((400, format!("uploaded mtd4 verification failed: {e}")));
-        }
+        let target_version =
+            verify_mtd4_image_with_unsquashfs(&staged_mtd4, unsquashfs_opt, None, None).map_err(
+                |e| {
+                    let _ = fs::remove_file(&staged_mtd4);
+                    (400, format!("uploaded mtd4 verification failed: {e}"))
+                },
+            )?;
 
         mgr_job.set_job(
             "promote_upload",
             "flashing",
             Some("staging in RAM and launching flash-mtd4.sh".to_string()),
         );
-        stage_ram_arm_and_launch_flash(&paths, &staged_mtd4, &expected, Some(active_version))
+        stage_ram_arm_and_launch_flash(&paths, &staged_mtd4, &tmp_mtd4, &expected, target_version)
     })
     .await
     .map_err(|e| (500, format!("promote upload task panicked: {e}")))?;
@@ -1481,7 +1531,7 @@ pub async fn verify_post_flash_on_startup(mgr: UpdateManager) {
         }
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if let Some(ref want) = target_ver {
-            if !got.contains(want.as_str()) {
+            if !version_matches(&got, want) {
                 return Err(format!("version mismatch: expected '{want}', got '{got}'"));
             }
         }
@@ -1529,7 +1579,16 @@ pub async fn verify_post_flash_on_startup(mgr: UpdateManager) {
     }
 
     if let Err(e) = disarm_repair_script(&paths) {
-        warn!(error = %e, "failed to disarm repair.sh after successful post-flash check");
+        error!(error = %e, "failed to disarm repair.sh after post-flash check");
+        let failed = FlashStatus {
+            state: "failed".to_string(),
+            target_version: status.target_version,
+            target_sha256: status.target_sha256,
+            updated_at_unix: ntp::now_unix_secs(),
+            detail: Some(format!("failed to disarm repair.sh: {e}")),
+        };
+        let _ = save_flash_status(&paths, &failed);
+        return;
     }
 
     let succeeded = FlashStatus {
@@ -2025,5 +2084,143 @@ mod tests {
         let saved: FlashStatus =
             serde_json::from_str(&fs::read_to_string(&paths.sd_last_flash_json).unwrap()).unwrap();
         assert_eq!(saved.state, "succeeded");
+    }
+
+    #[tokio::test]
+    async fn verify_post_flash_marks_failed_when_disarm_fails() {
+        let dir = TempDir::new("post_flash_disarm_fail");
+        let (paths, mgr) = make_fixture(&dir.path, true);
+
+        write_file(
+            &paths.flash_bin,
+            b"#!/bin/sh\necho 'libre-nibbles 0.2.0 (abc, built now)'\n",
+            0o755,
+        );
+        let armed = paths.sd_repair_dir.join("repair.sh");
+        let disabled = paths.sd_repair_dir.join("repair.sh.disabled");
+        fs::rename(&disabled, &armed).unwrap();
+        // Force fs::rename(armed, disabled) to fail with EISDIR/ENOTDIR portably.
+        fs::create_dir_all(disabled.join("blocker")).unwrap();
+
+        let in_prog = FlashStatus {
+            state: "in_progress".to_string(),
+            target_version: Some("0.2.0".to_string()),
+            target_sha256: Some("bb".repeat(32)),
+            updated_at_unix: 1_767_225_600,
+            detail: None,
+        };
+        save_flash_status(&paths, &in_prog).unwrap();
+
+        mgr.shared().state.write().await.mcu_connected = true;
+        verify_post_flash_on_startup(mgr).await;
+
+        assert!(armed.exists(), "repair.sh remains armed on disarm failure");
+        let saved_sd: FlashStatus =
+            serde_json::from_str(&fs::read_to_string(&paths.sd_last_flash_json).unwrap()).unwrap();
+        assert_eq!(saved_sd.state, "failed");
+        assert!(saved_sd
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("failed to disarm repair.sh"));
+        let st = UpdateState::load(&paths.update_state);
+        assert_eq!(
+            st.last_flash_result.as_ref().map(|r| r.state.as_str()),
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn version_matches_uses_exact_token() {
+        assert!(version_matches(
+            "libre-nibbles 0.1.0 (abc, built now)",
+            "0.1.0"
+        ));
+        assert!(!version_matches(
+            "libre-nibbles 0.1.01 (abc, built now)",
+            "0.1.0"
+        ));
+        assert!(!version_matches(
+            "libre-nibbles 0.2.0 (0.1.0, built now)",
+            "0.1.0"
+        ));
+        assert!(version_matches("0.2.0\n", "0.2.0"));
+        assert!(!version_matches("", "0.2.0"));
+    }
+
+    #[tokio::test]
+    async fn promote_uploaded_mtd4_sets_target_version_none_without_unsquashfs() {
+        let dir = TempDir::new("promote_upload_ver");
+        let (paths, mgr) = make_fixture(&dir.path, true);
+        let tmp_mtd4 = dir.path.join("ram_mtd4.new.bin");
+
+        // Configure passing preflight state with running version 0.1.0.
+        {
+            let mut st = mgr.shared().state.write().await;
+            st.binary_source = "sd".to_string();
+            st.sd_fallback_active = false;
+            st.mcu_connected = true;
+            st.camera.rtsp_online = true;
+            st.fault_active = false;
+            st.firmware_version = "0.1.0".to_string();
+        }
+        let update_state = UpdateState {
+            soak_started_at_unix: Some(ntp::now_unix_secs().saturating_sub(MIN_SOAK_SECS + 60)),
+            ..UpdateState::default()
+        };
+        update_state.save_atomic(&paths.update_state).unwrap();
+
+        // Fake flash-mtd4.sh that records argv into last_flash.log.
+        write_file(
+            &paths.ext_dir.join("flash-mtd4.sh"),
+            b"#!/bin/sh\necho \"args=$1|$2|$3\"\n",
+            0o755,
+        );
+
+        // Minimal valid SquashFS v4.0 xz header padded to MTD4_MIN_BYTES.
+        let mut img = vec![0u8; MTD4_MIN_BYTES];
+        img[0..4].copy_from_slice(&0x7371_7368u32.to_le_bytes()); // "hsqs"
+        img[12..16].copy_from_slice(&65_536u32.to_le_bytes());
+        img[20..22].copy_from_slice(&4u16.to_le_bytes()); // xz
+        img[24..26].copy_from_slice(&0x00c0u16.to_le_bytes());
+        img[28..30].copy_from_slice(&4u16.to_le_bytes());
+        img[30..32].copy_from_slice(&0u16.to_le_bytes());
+        let expected_sha = to_hex(&sha256_bytes(&img));
+
+        let status = promote_uploaded_mtd4_inner(
+            &mgr,
+            &img,
+            &expected_sha,
+            true,
+            false,
+            32 * 1024,
+            &tmp_mtd4,
+        )
+        .await
+        .expect("promote_uploaded_mtd4 should succeed");
+
+        assert_eq!(status.state, "in_progress");
+        assert_eq!(
+            status.target_version, None,
+            "must NOT stamp running daemon version onto unprobed uploaded mtd4"
+        );
+        assert_eq!(status.target_sha256.as_deref(), Some(expected_sha.as_str()));
+
+        // Wait briefly for the detached fake flash-mtd4.sh to append its args line.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut logged = String::new();
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(s) = fs::read_to_string(&paths.last_flash_log) {
+                if s.contains("args=") {
+                    logged = s;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            logged.contains(&expected_sha),
+            "flash-mtd4.sh should receive expected sha256 as 3rd arg, got: {logged:?}"
+        );
     }
 }
