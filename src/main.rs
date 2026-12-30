@@ -422,6 +422,15 @@ async fn async_main(cli: CliArgs) {
         tokio::spawn(camera::alarm::run_alarm_listener(shared.clone()));
     }
 
+    let update_mgr = crate::update::UpdateManager::new(
+        crate::update::UpdatePaths::default_device(),
+        shared.clone(),
+    );
+    tokio::spawn(crate::update::promote::verify_post_flash_on_startup(
+        update_mgr.clone(),
+    ));
+    let _update_mgr = update_mgr;
+
     let web_shared = shared.clone();
     let web_mcu = mcu_handle.clone();
     let web_wifi = wifi_handle.clone();

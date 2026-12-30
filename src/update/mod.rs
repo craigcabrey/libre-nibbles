@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod promote;
 pub mod sd;
 pub mod verify;
 
