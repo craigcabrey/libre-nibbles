@@ -5,6 +5,7 @@ mod mqtt;
 mod ntp;
 mod state;
 mod sysinfo;
+mod update;
 mod web;
 mod wifi;
 
@@ -46,6 +47,8 @@ struct CliArgs {
     health_port: u16,
     health_timeout_secs: u64,
     health_strict: bool,
+    verify_sha256: Option<(PathBuf, String)>,
+    verify_elf: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
@@ -55,12 +58,32 @@ fn parse_args() -> CliArgs {
     let mut health_port = 80u16;
     let mut health_timeout_secs = 3u64;
     let mut health_strict = false;
+    let mut verify_sha256 = None;
+    let mut verify_elf = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-v" | "--version" => show_version = true,
             "--health-check" => health_check = true,
             "--strict" => health_strict = true,
+            "--verify-sha256" => {
+                let path = args.next().unwrap_or_else(|| {
+                    eprintln!("error: --verify-sha256 requires <path> <expected_hex>");
+                    std::process::exit(2);
+                });
+                let expected = args.next().unwrap_or_else(|| {
+                    eprintln!("error: --verify-sha256 requires <path> <expected_hex>");
+                    std::process::exit(2);
+                });
+                verify_sha256 = Some((PathBuf::from(path), expected));
+            }
+            "--verify-elf" => {
+                let path = args.next().unwrap_or_else(|| {
+                    eprintln!("error: --verify-elf requires <path>");
+                    std::process::exit(2);
+                });
+                verify_elf = Some(PathBuf::from(path));
+            }
             "--port" => {
                 if let Some(p) = args.next() {
                     health_port = p.parse().unwrap_or_else(|_| {
@@ -93,7 +116,7 @@ fn parse_args() -> CliArgs {
             }
             "-h" | "--help" => {
                 println!(
-                    "libre-nibbles {}\nUsage: libre-nibbles [--config PATH] [--version] [--health-check [--port PORT] [--timeout SECS] [--strict]]",
+                    "libre-nibbles {}\nUsage: libre-nibbles [--config PATH] [--version] [--health-check [--port PORT] [--timeout SECS] [--strict]] [--verify-sha256 PATH HEX] [--verify-elf PATH]",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -111,6 +134,8 @@ fn parse_args() -> CliArgs {
         health_port,
         health_timeout_secs,
         health_strict,
+        verify_sha256,
+        verify_elf,
     }
 }
 
@@ -198,6 +223,24 @@ fn main() {
             Ok(()) => std::process::exit(0),
             Err(msg) => {
                 eprintln!("health-check failed: {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some((path, expected)) = cli.verify_sha256 {
+        match crate::update::verify::verify_file_sha256(&path, &expected) {
+            Ok(()) => std::process::exit(0),
+            Err(msg) => {
+                eprintln!("verify-sha256 failed: {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(path) = cli.verify_elf {
+        match crate::update::verify::verify_static_arm32_elf_file(&path) {
+            Ok(()) => std::process::exit(0),
+            Err(msg) => {
+                eprintln!("verify-elf failed: {msg}");
                 std::process::exit(1);
             }
         }
