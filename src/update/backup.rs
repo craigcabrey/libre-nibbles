@@ -675,7 +675,7 @@ fn load_verified_backup_manifest(dir: &Path) -> Option<BackupManifest> {
     Some(manifest)
 }
 
-fn prune_old_backups(backups_dir: &Path) {
+fn prune_old_backups(backups_dir: &Path, protect_id: &str) {
     let Ok(read_dir) = fs::read_dir(backups_dir) else {
         return;
     };
@@ -697,7 +697,10 @@ fn prune_old_backups(backups_dir: &Path) {
 
     if verified.len() > KEEP_NEWEST_BACKUPS {
         let newest_start = verified.len() - KEEP_NEWEST_BACKUPS;
-        for (_, _, dir) in &verified[1..newest_start] {
+        for (_, id, dir) in &verified[1..newest_start] {
+            if id == protect_id {
+                continue;
+            }
             let _ = fs::remove_dir_all(dir);
         }
         sync_parent_dir(backups_dir);
@@ -912,7 +915,7 @@ pub(crate) fn create_backup_with_mtd_dir(
         let _ = fs::set_permissions(&repair_path, fs::Permissions::from_mode(0o755));
         sync_parent_dir(&paths.sd_repair_dir);
 
-        prune_old_backups(&paths.sd_backups_dir);
+        prune_old_backups(&paths.sd_backups_dir, &backup_id);
 
         Ok(BackupSummary {
             id: backup_id,
@@ -1444,7 +1447,7 @@ mtd5: 00000100 00000010 \"DATA\"
         }
 
         // Prune explicitly with deterministic timestamps.
-        prune_old_backups(&paths.sd_backups_dir);
+        prune_old_backups(&paths.sd_backups_dir, ids.last().unwrap());
 
         let remaining: Vec<String> = fs::read_dir(&paths.sd_backups_dir)
             .unwrap()
