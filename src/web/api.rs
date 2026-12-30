@@ -714,14 +714,19 @@ pub async fn get_update_status(State(ctx): State<AppContext>) -> Response {
 }
 
 pub async fn post_update_sd_mount(State(ctx): State<AppContext>) -> Response {
-    let Some(_guard) = ctx.update.try_lock() else {
+    let Some(guard) = ctx.update.try_lock() else {
         return json_error(
             StatusCode::CONFLICT,
             "another update operation is already in progress",
         );
     };
     let paths = ctx.update.paths().clone();
-    match tokio::task::spawn_blocking(move || sd::try_mount_sd(&paths)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        sd::try_mount_sd(&paths)
+    })
+    .await
+    {
         Ok(Ok(sd_status)) => {
             (StatusCode::OK, Json(json!({ "ok": true, "sd": sd_status }))).into_response()
         }
@@ -734,7 +739,7 @@ pub async fn post_update_sd_mount(State(ctx): State<AppContext>) -> Response {
 }
 
 pub async fn post_update_backup(State(ctx): State<AppContext>) -> Response {
-    let Some(_guard) = ctx.update.try_lock() else {
+    let Some(guard) = ctx.update.try_lock() else {
         return json_error(
             StatusCode::CONFLICT,
             "another update operation is already in progress",
@@ -752,57 +757,58 @@ pub async fn post_update_backup(State(ctx): State<AppContext>) -> Response {
         )
     };
 
-    let mgr = ctx.update.clone();
-    mgr.set_job(
-        "backup",
-        "checking",
-        Some("checking SD card and root integrity".to_string()),
-    );
-    let mgr_task = mgr.clone();
-
+    let mgr_task = ctx.update.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let paths = mgr_task.paths();
-        let sd_status = sd::classify_sd(paths, sd::TIER1_MIN_FREE_BYTES);
-        if sd_status.health != SdHealth::Healthy {
-            return Err((StatusCode::PRECONDITION_FAILED, sd_status.message));
-        }
-        let root_report = check_root_integrity(paths);
-        if !root_report.ok {
-            let failing: Vec<&str> = root_report
-                .checks
-                .iter()
-                .filter(|c| !c.ok)
-                .map(|c| c.name)
-                .collect();
-            return Err((
-                StatusCode::PRECONDITION_FAILED,
-                format!("root integrity check failed: {}", failing.join(", ")),
-            ));
-        }
+        let _guard = guard;
         mgr_task.set_job(
             "backup",
-            "backing_up",
-            Some("dumping MTD partitions and /ext/etc".to_string()),
+            "checking",
+            Some("checking SD card and root integrity".to_string()),
         );
-        let summary = backup::create_backup(
-            paths,
-            &version,
-            &build_sha,
-            &binary_source,
-            &mac,
-            &device_name,
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-        let mut st = UpdateState::load(&paths.update_state);
-        st.last_backup = Some(summary.clone());
-        st.save_atomic(&paths.update_state)
+        let outcome = (|| {
+            let paths = mgr_task.paths();
+            let sd_status = sd::classify_sd(paths, sd::TIER1_MIN_FREE_BYTES);
+            if sd_status.health != SdHealth::Healthy {
+                return Err((StatusCode::PRECONDITION_FAILED, sd_status.message));
+            }
+            let root_report = check_root_integrity(paths);
+            if !root_report.ok {
+                let failing: Vec<&str> = root_report
+                    .checks
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| c.name)
+                    .collect();
+                return Err((
+                    StatusCode::PRECONDITION_FAILED,
+                    format!("root integrity check failed: {}", failing.join(", ")),
+                ));
+            }
+            mgr_task.set_job(
+                "backup",
+                "backing_up",
+                Some("dumping MTD partitions and /ext/etc".to_string()),
+            );
+            let summary = backup::create_backup(
+                paths,
+                &version,
+                &build_sha,
+                &binary_source,
+                &mac,
+                &device_name,
+            )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(summary)
+
+            let mut st = UpdateState::load(&paths.update_state);
+            st.last_backup = Some(summary.clone());
+            st.save_atomic(&paths.update_state)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok(summary)
+        })();
+        mgr_task.clear_job();
+        outcome
     })
     .await;
-
-    mgr.clear_job();
 
     match res {
         Ok(Ok(summary)) => (
@@ -1058,14 +1064,14 @@ pub async fn post_update_quarantine_clear(State(ctx): State<AppContext>, body: B
     };
 
     let target = match req.sha256.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => match normalize_sha256_hex(raw) {
+        Some(raw) => match normalize_sha256_hex(raw) {
             Ok(h) => Some(h),
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
         },
-        _ => None,
+        None => None,
     };
 
-    let Some(_guard) = ctx.update.try_lock() else {
+    let Some(guard) = ctx.update.try_lock() else {
         return json_error(
             StatusCode::CONFLICT,
             "another update operation is already in progress",
@@ -1073,7 +1079,12 @@ pub async fn post_update_quarantine_clear(State(ctx): State<AppContext>, body: B
     };
 
     let q_path = ctx.update.paths().quarantine_file.clone();
-    match tokio::task::spawn_blocking(move || clear_quarantine(&q_path, target.as_deref())).await {
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        clear_quarantine(&q_path, target.as_deref())
+    })
+    .await
+    {
         Ok(Ok(removed)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "removed": removed })),

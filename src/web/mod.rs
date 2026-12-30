@@ -948,6 +948,27 @@ mod tests {
         append_quarantine(&paths.quarantine_file, &h1).unwrap();
         append_quarantine(&paths.quarantine_file, &h2).unwrap();
 
+        // Empty or whitespace-only sha256 must return 400 (only absent/null clears all).
+        for bad_body in [r#"{"sha256":""}"#, r#"{"sha256":"   "}"#] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/update/quarantine/clear")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for body {bad_body}"
+            );
+        }
+
         let resp = app
             .clone()
             .oneshot(
