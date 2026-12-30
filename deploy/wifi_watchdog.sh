@@ -12,8 +12,13 @@ AP_SENTINEL=/tmp/libre-nibbles.ap_mode
 SEPCAM_LOG=/tmp/sepcamera.log
 FLASH_BIN=/fm/usr/bin/libre-nibbles
 SD_BIN=/mnt/s0/libre-nibbles
+SD_SHA_FILE=/mnt/s0/libre-nibbles.sha256
+SD_PENDING=/mnt/s0/.nibbles-update/pending
 SD_RUN=/tmp/libre-nibbles
 SD_BAD_FILE=/tmp/libre-nibbles.sd_bad
+SD_ERROR_FILE=/tmp/libre-nibbles.sd_error
+SD_QUARANTINE_FILE=/ext/etc/libre-nibbles/sd_quarantine.txt
+RESTART_FLAG=/tmp/libre-nibbles.restart
 SOURCE_FILE=/tmp/libre-nibbles.source
 CFG=/ext/etc/libre-nibbles/config.toml
 
@@ -145,8 +150,32 @@ ensure_camera() {
     fi
 }
 
+write_sd_error() {
+    echo "$1" > "$SD_ERROR_FILE"
+    log "SD error: $1"
+}
+
 is_sd_hash_bad() {
-    [ -f "$SD_BAD_FILE" ] && grep -q "^${1}$" "$SD_BAD_FILE" 2>/dev/null
+    [ -z "$1" ] && return 1
+    if [ -f "$SD_BAD_FILE" ] && grep -q "^${1}$" "$SD_BAD_FILE" 2>/dev/null; then
+        return 0
+    fi
+    if [ -f "$SD_QUARANTINE_FILE" ] && grep -q "^${1}$" "$SD_QUARANTINE_FILE" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+quarantine_sd_hash() {
+    h="$1"
+    [ -z "$h" ] && return 0
+    if [ ! -f "$SD_BAD_FILE" ] || ! grep -q "^${h}$" "$SD_BAD_FILE" 2>/dev/null; then
+        echo "$h" >> "$SD_BAD_FILE"
+    fi
+    mkdir -p /ext/etc/libre-nibbles 2>/dev/null || true
+    if [ ! -f "$SD_QUARANTINE_FILE" ] || ! grep -q "^${h}$" "$SD_QUARANTINE_FILE" 2>/dev/null; then
+        echo "$h" >> "$SD_QUARANTINE_FILE"
+    fi
 }
 
 health_probe() {
@@ -159,23 +188,65 @@ health_probe() {
 
 start_daemon() {
     if [ -s "$SD_BIN" ]; then
-        SD_HASH="$(md5sum "$SD_BIN" 2>/dev/null | awk '{print $1}')"
-        if [ -n "$SD_HASH" ] && ! is_sd_hash_bad "$SD_HASH"; then
-            log "trying SD build ($SD_HASH)"
+        SD_OK=1
+        SD_HASH=""
+
+        rm -f "$SD_RUN"
+        if ! cp "$SD_BIN" "$SD_RUN" 2>/dev/null; then
             rm -f "$SD_RUN"
-            cp "$SD_BIN" "$SD_RUN"
+            write_sd_error "failed to copy $SD_BIN to $SD_RUN"
+            SD_OK=0
+        fi
+
+        if [ "$SD_OK" -eq 1 ]; then
+            if [ -f "$SD_SHA_FILE" ]; then
+                EXPECTED_SHA="$(awk '{print tolower($1); exit}' "$SD_SHA_FILE" 2>/dev/null)"
+                if [ -z "$EXPECTED_SHA" ]; then
+                    write_sd_error "SD SHA-256 sidecar is empty or unreadable"
+                    rm -f "$SD_RUN"
+                    SD_OK=0
+                elif [ -x "$FLASH_BIN" ]; then
+                    if "$FLASH_BIN" --verify-sha256 "$SD_RUN" "$EXPECTED_SHA" >/dev/null 2>&1; then
+                        SD_HASH="$EXPECTED_SHA"
+                    else
+                        write_sd_error "SD SHA-256 mismatch for $EXPECTED_SHA"
+                        rm -f "$SD_RUN"
+                        SD_OK=0
+                    fi
+                else
+                    SD_HASH="$EXPECTED_SHA"
+                fi
+            else
+                SD_HASH="$(md5sum "$SD_RUN" 2>/dev/null | awk '{print $1}')"
+                if [ -z "$SD_HASH" ]; then
+                    write_sd_error "failed to compute md5sum for $SD_RUN"
+                    rm -f "$SD_RUN"
+                    SD_OK=0
+                fi
+            fi
+        fi
+
+        if [ "$SD_OK" -eq 1 ] && is_sd_hash_bad "$SD_HASH"; then
+            write_sd_error "SD build ($SD_HASH) is quarantined"
+            rm -f "$SD_RUN"
+            SD_OK=0
+        fi
+
+        if [ "$SD_OK" -eq 1 ]; then
+            log "trying SD build ($SD_HASH)"
             chmod 755 "$SD_RUN"
             echo sd > "$SOURCE_FILE"
             "$SD_RUN" --config "$CFG" </dev/null >/tmp/libre-nibbles.log 2>&1 &
             PID=$!
 
             tries=0
-            while [ "$tries" -lt 10 ]; do
+            while [ "$tries" -lt 15 ]; do
                 if [ ! -d "/proc/$PID" ]; then
                     break
                 fi
                 if health_probe 2; then
                     log "SD build healthy ($SD_HASH)"
+                    rm -f "$SD_PENDING" "$SD_ERROR_FILE"
                     HEALTH_FAILS=0
                     ACTIVE_SD_HASH="$SD_HASH"
                     return 0
@@ -184,12 +255,18 @@ start_daemon() {
                 tries=$((tries + 1))
             done
 
-            log "quarantining SD build ($SD_HASH); falling back to flash"
+            if [ ! -d "/proc/$PID" ]; then
+                REASON="SD build ($SD_HASH) exited before passing health gate"
+            else
+                REASON="SD build ($SD_HASH) failed health gate after 30s"
+            fi
+            log "quarantining $REASON; falling back to flash"
             kill "$PID" 2>/dev/null || true
             sleep 1
             kill -9 "$PID" 2>/dev/null || true
-            rm -f "$SD_RUN"
-            echo "$SD_HASH" >> "$SD_BAD_FILE"
+            rm -f "$SD_PENDING" "$SD_RUN"
+            quarantine_sd_hash "$SD_HASH"
+            write_sd_error "$REASON"
             ACTIVE_SD_HASH=""
         fi
     fi
@@ -224,8 +301,9 @@ ensure_daemon() {
                 killall -9 libre-nibbles 2>/dev/null || true
                 if [ "$(cat "$SOURCE_FILE" 2>/dev/null)" = "sd" ] && [ -n "$ACTIVE_SD_HASH" ]; then
                     log "quarantining SD build ($ACTIVE_SD_HASH) after runtime health failures"
-                    echo "$ACTIVE_SD_HASH" >> "$SD_BAD_FILE"
-                    rm -f "$SD_RUN"
+                    quarantine_sd_hash "$ACTIVE_SD_HASH"
+                    write_sd_error "SD build ($ACTIVE_SD_HASH) failed 3 consecutive runtime health checks"
+                    rm -f "$SD_PENDING" "$SD_RUN"
                     ACTIVE_SD_HASH=""
                 fi
                 HEALTH_FAILS=0
@@ -245,11 +323,32 @@ if [ -b /dev/mmcblk0p1 ] || [ -b /dev/mmcblk0 ]; then
         sleep 1
         wait_i=$((wait_i + 1))
     done
+    if ! grep -q " /mnt/s0 " /proc/mounts 2>/dev/null; then
+        write_sd_error "SD mount timeout waiting for /mnt/s0 after 6s"
+    fi
 fi
 
 log "wifi_watchdog started (pid=$$, interval=${INTERVAL}s)"
 
 while true; do
+    if [ -f "$RESTART_FLAG" ]; then
+        log "restart flag detected; restarting daemon immediately"
+        rm -f "$RESTART_FLAG"
+        wait_exit=0
+        while pidof libre-nibbles >/dev/null 2>&1 && [ "$wait_exit" -lt 3 ]; do
+            sleep 1
+            wait_exit=$((wait_exit + 1))
+        done
+        if pidof libre-nibbles >/dev/null 2>&1; then
+            killall libre-nibbles 2>/dev/null || true
+            sleep 1
+            killall -9 libre-nibbles 2>/dev/null || true
+        fi
+        HEALTH_FAILS=0
+        ACTIVE_SD_HASH=""
+        start_daemon
+        continue
+    fi
     ensure_driver
     if [ -d /sys/class/net/wlan0 ]; then
         ensure_wifi
@@ -257,5 +356,12 @@ while true; do
     ensure_ssh
     ensure_camera
     ensure_daemon
-    sleep "$INTERVAL"
+    sleep_i=0
+    while [ "$sleep_i" -lt "$INTERVAL" ]; do
+        if [ -f "$RESTART_FLAG" ]; then
+            break
+        fi
+        sleep 1
+        sleep_i=$((sleep_i + 1))
+    done
 done

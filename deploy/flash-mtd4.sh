@@ -1,39 +1,91 @@
 #!/bin/sh
 # On-device RAM-only flasher for mtd4 (CUSFM). Uses only /bin/busybox applets from mtd3 ROOTFS.
-# Usage: flash-mtd4.sh <image-path> <expected-md5>
+# Usage: flash-mtd4.sh <image-path> <expected-md5> [expected-sha256]
 
 set -u
 
 IMG="${1:-}"
 EXPECTED_MD5="${2:-}"
+EXPECTED_SHA256="${3:-}"
 MAX_BYTES=12124160 # 0xB90000
+EXPECTED_MTD4_HEX="00b90000"
+MIN_MEM_KB=20480
+FLASH_BIN=/fm/usr/bin/libre-nibbles
 LOG=/ext/etc/libre-nibbles/last_flash.log
+LAST_FLASH_JSON=/mnt/s0/.nibbles-update/last_flash.json
+REPAIR_ARMED=/mnt/s0/mf_repair/repair.sh
+REPAIR_DISABLED=/mnt/s0/mf_repair/repair.sh.disabled
 
 mkdir -p /ext/etc/libre-nibbles
 
+abort_pre_stop() {
+    echo "ABORT: $1" >> "$LOG"
+    echo "ABORT: $1" >&2
+    exit 1
+}
+
+write_last_flash_aborted() {
+    detail="$1"
+    now_unix="$(date +%s 2>/dev/null || echo 0)"
+    case "$now_unix" in
+        *[!0-9]*|"") now_unix=0 ;;
+    esac
+    case "$EXPECTED_SHA256" in
+        *[!0-9a-fA-F]*|"") sha_json="null" ;;
+        *) sha_json="\"$EXPECTED_SHA256\"" ;;
+    esac
+    if grep -q " /mnt/s0 " /proc/mounts 2>/dev/null; then
+        mkdir -p /mnt/s0/.nibbles-update 2>/dev/null || true
+        cat > "${LAST_FLASH_JSON}.tmp" <<EOF
+{
+  "state": "aborted",
+  "target_version": null,
+  "target_sha256": ${sha_json},
+  "updated_at_unix": ${now_unix},
+  "detail": "${detail}"
+}
+EOF
+        mv "${LAST_FLASH_JSON}.tmp" "$LAST_FLASH_JSON" 2>/dev/null || true
+    fi
+}
+
 if [ -z "$IMG" ] || [ -z "$EXPECTED_MD5" ]; then
-    echo "Usage: $0 <image-path> <expected-md5>" >&2
+    echo "Usage: $0 <image-path> <expected-md5> [expected-sha256]" >&2
     exit 2
 fi
 
 if [ ! -f "$IMG" ]; then
-    echo "ABORT: image not found: $IMG" >> "$LOG"
-    echo "ABORT: image not found: $IMG" >&2
-    exit 1
+    abort_pre_stop "image not found: $IMG"
+fi
+
+if [ ! -e /dev/mtd4 ]; then
+    abort_pre_stop "/dev/mtd4 does not exist"
+fi
+
+MTD4_SIZE_HEX="$(awk '/^mtd4:/ {print tolower($2); exit}' /proc/mtd 2>/dev/null)"
+if [ "$MTD4_SIZE_HEX" != "$EXPECTED_MTD4_HEX" ]; then
+    abort_pre_stop "mtd4 size mismatch in /proc/mtd (got '${MTD4_SIZE_HEX:-missing}', expected '$EXPECTED_MTD4_HEX')"
+fi
+
+MEM_AVAIL_KB="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null)"
+if [ -z "$MEM_AVAIL_KB" ] || [ "$MEM_AVAIL_KB" -lt "$MIN_MEM_KB" ]; then
+    abort_pre_stop "insufficient MemAvailable (${MEM_AVAIL_KB:-unknown} kB; need >= ${MIN_MEM_KB} kB)"
 fi
 
 IMG_SIZE="$(ls -l "$IMG" | awk '{print $5}')"
 if [ -z "$IMG_SIZE" ] || [ "$IMG_SIZE" -le 0 ] || [ "$IMG_SIZE" -gt "$MAX_BYTES" ]; then
-    echo "ABORT: image size out of range ($IMG_SIZE bytes; max $MAX_BYTES)" >> "$LOG"
-    echo "ABORT: image size out of range ($IMG_SIZE bytes; max $MAX_BYTES)" >&2
-    exit 1
+    abort_pre_stop "image size out of range ($IMG_SIZE bytes; max $MAX_BYTES)"
 fi
 
 ACTUAL_MD5="$(md5sum "$IMG" | awk '{print $1}')"
 if [ "$ACTUAL_MD5" != "$EXPECTED_MD5" ]; then
-    echo "ABORT: MD5 mismatch (got $ACTUAL_MD5, expected $EXPECTED_MD5)" >> "$LOG"
-    echo "ABORT: MD5 mismatch (got $ACTUAL_MD5, expected $EXPECTED_MD5)" >&2
-    exit 1
+    abort_pre_stop "MD5 mismatch (got $ACTUAL_MD5, expected $EXPECTED_MD5)"
+fi
+
+if [ -n "$EXPECTED_SHA256" ] && [ -x "$FLASH_BIN" ]; then
+    if ! "$FLASH_BIN" --verify-sha256 "$IMG" "$EXPECTED_SHA256" >> "$LOG" 2>&1; then
+        abort_pre_stop "SHA-256 verification failed (expected $EXPECTED_SHA256)"
+    fi
 fi
 
 kill_by_cmdline() {
@@ -65,7 +117,7 @@ kill_fm_holders() {
     done
 }
 
-echo "=== flash-mtd4 start: $IMG ($IMG_SIZE bytes, md5=$ACTUAL_MD5) ===" > "$LOG"
+echo "=== flash-mtd4 start: $IMG ($IMG_SIZE bytes, md5=$ACTUAL_MD5, sha256=${EXPECTED_SHA256:-none}) ===" > "$LOG"
 
 # Stop watchdog first by cmdline (avoids BusyBox 15-char comm truncation of wifi_watchdog.sh).
 if [ -f /tmp/wifi_watchdog.pid ]; then
@@ -132,6 +184,10 @@ if [ "$UNMOUNTED" -ne 1 ]; then
     done
     echo "Remaining loaded modules:" >> "$LOG"
     lsmod >> "$LOG" 2>&1 || true
+    if [ -f "$REPAIR_ARMED" ]; then
+        mv -f "$REPAIR_ARMED" "$REPAIR_DISABLED" 2>/dev/null || true
+    fi
+    write_last_flash_aborted "umount /fm failed; mtd4 untouched"
     echo "ABORT: umount /fm failed; mtd4 untouched" >> "$LOG"
     sync
     /sbin/reboot
