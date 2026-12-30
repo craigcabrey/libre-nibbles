@@ -27,9 +27,16 @@ use crate::state::{LogRing, LogRingLayer, SharedState, StateEvent};
 
 const TIME_SYNC_FLAG_PATH: &str = "/tmp/time_sync.txt";
 const MIN_VALID_UNIX_2026: u64 = 1_767_225_600;
+const CLOCK_WATCH_INTERVAL_SECS: u64 = 10;
 
 fn touch_time_sync_flag() {
     let _ = std::fs::write(TIME_SYNC_FLAG_PATH, "");
+}
+
+fn ensure_time_sync_flag() {
+    if !std::path::Path::new(TIME_SYNC_FLAG_PATH).exists() {
+        touch_time_sync_flag();
+    }
 }
 
 struct CliArgs {
@@ -241,17 +248,24 @@ async fn async_main(cli: CliArgs) {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let mcu_handle = CommandHandle::new(cmd_tx);
 
-    // Boot-time SNTP sync (fast retry on boot until first sync, then periodic).
+    // Boot-time SNTP sync (fast retry on boot until first sync, then periodic
+    // with a monotonic watchdog to catch unexpected wall-clock jumps such as
+    // stock sepcamera restoring a stale RTC).
     let ntp_shared = shared.clone();
     let ntp_mcu = mcu_handle.clone();
     tokio::spawn(async move {
         let servers = ntp_shared.config.effective_ntp_servers();
         let mut retry_secs = 5u64;
+        let mut last_sync: Option<(u64, tokio::time::Instant)> = None;
+        let mut re_sync_needed = false;
         loop {
             match ntp::sync_any(&servers, ntp_shared.config.ntp_port).await {
                 Ok((server, ts)) => {
                     info!(server = %server, unix_secs = ts, "SNTP sync complete");
                     touch_time_sync_flag();
+                    let sync_instant = tokio::time::Instant::now();
+                    last_sync = Some((ts, sync_instant));
+                    re_sync_needed = false;
                     {
                         let mut st = ntp_shared.state.write().await;
                         st.ntp_last_sync_unix = Some(ts);
@@ -262,14 +276,45 @@ async fn async_main(cli: CliArgs) {
                         warn!(error = %e, "failed to push synced time to MCU");
                     }
                     retry_secs = 5;
-                    tokio::time::sleep(Duration::from_secs(
-                        ntp_shared.config.ntp_sync_interval_secs.max(60),
-                    ))
-                    .await;
+
+                    let sync_interval = ntp_shared.config.ntp_sync_interval_secs.max(60);
+                    loop {
+                        let elapsed = sync_instant.elapsed().as_secs();
+                        if elapsed >= sync_interval {
+                            break;
+                        }
+                        let sleep_secs = (sync_interval - elapsed).min(CLOCK_WATCH_INTERVAL_SECS);
+                        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+                        ensure_time_sync_flag();
+                        let elapsed = sync_instant.elapsed().as_secs();
+                        if let Some(drift_secs) = ntp::detect_clock_jump(
+                            ts,
+                            elapsed,
+                            ntp::now_unix_secs(),
+                            ntp::CLOCK_JUMP_THRESHOLD_SECS,
+                        ) {
+                            warn!(
+                                drift_secs,
+                                "system wall clock jumped unexpectedly (e.g. sepcamera RTC restore); re-syncing SNTP immediately"
+                            );
+                            re_sync_needed = true;
+                            retry_secs = 10;
+                            break;
+                        }
+                    }
                 }
                 Err(e) => {
-                    let not_synced = ntp_shared.state.read().await.ntp_last_sync_unix.is_none();
-                    if not_synced {
+                    let clock_broken = last_sync.is_some_and(|(sync_unix, sync_instant)| {
+                        re_sync_needed
+                            && ntp::detect_clock_jump(
+                                sync_unix,
+                                sync_instant.elapsed().as_secs(),
+                                ntp::now_unix_secs(),
+                                ntp::CLOCK_JUMP_THRESHOLD_SECS,
+                            )
+                            .is_some()
+                    });
+                    if last_sync.is_none() || clock_broken {
                         warn!(error = %e, retry_secs, "SNTP sync failed; retrying soon");
                         tokio::time::sleep(Duration::from_secs(retry_secs)).await;
                         retry_secs = match retry_secs {
@@ -279,6 +324,7 @@ async fn async_main(cli: CliArgs) {
                         };
                     } else {
                         warn!(error = %e, "SNTP sync failed");
+                        re_sync_needed = false;
                         tokio::time::sleep(Duration::from_secs(
                             ntp_shared.config.ntp_sync_interval_secs.max(60),
                         ))

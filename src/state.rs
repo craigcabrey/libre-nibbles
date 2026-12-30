@@ -374,15 +374,20 @@ impl FeederState {
         }
     }
 
-    pub fn record_feed(&mut self, portions: u8, source: &str, note: Option<String>, tz: &PosixTz) {
-        let now_u = ntp::now_unix_secs();
-        let local = tz.local_from_unix(now_u as i64);
-        let key = local.date_key();
-        if self.today_key != key {
+    fn maybe_rollover_date(&mut self, key: String) {
+        if self.today_key.is_empty() {
+            self.today_key = key;
+        } else if key > self.today_key {
             self.today_key = key;
             self.today_portions = 0;
             self.detection.pet_visits_today = 0;
         }
+    }
+
+    pub fn record_feed(&mut self, portions: u8, source: &str, note: Option<String>, tz: &PosixTz) {
+        let now_u = ntp::now_unix_secs();
+        let local = tz.local_from_unix(now_u as i64);
+        self.maybe_rollover_date(local.date_key());
         self.today_portions = self.today_portions.saturating_add(portions as u32);
         self.last_feed_unix = Some(now_u);
         self.last_feed_portions = Some(portions);
@@ -408,12 +413,7 @@ impl FeederState {
         self.sd_fallback_active = sysinfo::read_sd_fallback_active();
         let now_u = ntp::now_unix_secs();
         let local = tz.local_from_unix(now_u as i64);
-        let key = local.date_key();
-        if self.today_key != key && !self.today_key.is_empty() {
-            self.today_key = key;
-            self.today_portions = 0;
-            self.detection.pet_visits_today = 0;
-        }
+        self.maybe_rollover_date(local.date_key());
         self.local_time_iso = local.format_iso_local();
         self.desiccant_days_remaining = compute_desiccant_days_remaining(
             self.desiccant_reset_unix,
@@ -482,5 +482,57 @@ impl SharedState {
     pub async fn persist(&self) -> Result<(), String> {
         let persisted = self.state.read().await.to_persisted();
         persisted.save_atomic(&self.config.state_path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(today_key: &str, today_portions: u32, pet_visits: u32) -> FeederState {
+        let cfg = Config::default();
+        let persisted = PersistedState::default();
+        let tz = PosixTz::default();
+        let mut st = FeederState::from_config_and_persisted(&cfg, &persisted, &tz);
+        st.today_key = today_key.to_string();
+        st.today_portions = today_portions;
+        st.detection.pet_visits_today = pet_visits;
+        st
+    }
+
+    #[test]
+    fn date_rollover_ignores_backward_and_same_date() {
+        let mut st = test_state("2026-12-30", 5, 3);
+
+        st.maybe_rollover_date("2026-12-30".to_string());
+        assert_eq!(st.today_key, "2026-12-30");
+        assert_eq!(st.today_portions, 5);
+        assert_eq!(st.detection.pet_visits_today, 3);
+
+        // Yesterday.
+        st.maybe_rollover_date("2026-12-29".to_string());
+        assert_eq!(st.today_key, "2026-12-30");
+        assert_eq!(st.today_portions, 5);
+        assert_eq!(st.detection.pet_visits_today, 3);
+
+        // Stale RTC / Unix epoch jump.
+        st.maybe_rollover_date("1970-01-01".to_string());
+        assert_eq!(st.today_key, "2026-12-30");
+        assert_eq!(st.today_portions, 5);
+        assert_eq!(st.detection.pet_visits_today, 3);
+    }
+
+    #[test]
+    fn date_rollover_resets_on_forward_date_and_sets_when_empty() {
+        let mut st = test_state("", 2, 1);
+        st.maybe_rollover_date("2026-12-30".to_string());
+        assert_eq!(st.today_key, "2026-12-30");
+        assert_eq!(st.today_portions, 2);
+        assert_eq!(st.detection.pet_visits_today, 1);
+
+        st.maybe_rollover_date("2026-12-31".to_string());
+        assert_eq!(st.today_key, "2026-12-31");
+        assert_eq!(st.today_portions, 0);
+        assert_eq!(st.detection.pet_visits_today, 0);
     }
 }

@@ -6,6 +6,28 @@ use tracing::{debug, info, warn};
 
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
+/// Minimum divergence between expected monotonic progression and wall clock
+/// that triggers an immediate SNTP re-sync.
+pub const CLOCK_JUMP_THRESHOLD_SECS: u64 = 60;
+
+/// Detect whether the system wall clock jumped relative to monotonic time since
+/// the last successful SNTP sync. Returns `Some(drift_secs)` when the absolute
+/// drift exceeds `threshold_secs`.
+pub fn detect_clock_jump(
+    synced_unix: u64,
+    elapsed_monotonic_secs: u64,
+    current_unix: u64,
+    threshold_secs: u64,
+) -> Option<i64> {
+    let expected = synced_unix.saturating_add(elapsed_monotonic_secs) as i128;
+    let drift = (current_unix as i128) - expected;
+    if drift.unsigned_abs() > threshold_secs as u128 {
+        Some(drift.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+    } else {
+        None
+    }
+}
+
 /// Civil date/time broken down for MCU `cmd=0x06` time sync replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalDateTime {
@@ -558,5 +580,63 @@ mod tests {
         let (s, ns) = parse_sntp_response(&resp).unwrap();
         assert_eq!(s, target_unix);
         assert_eq!(ns, 500_000_000);
+    }
+
+    #[test]
+    fn detect_clock_jump_normal_progression() {
+        let base = 1_767_225_600u64;
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 120, CLOCK_JUMP_THRESHOLD_SECS),
+            None
+        );
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 150, CLOCK_JUMP_THRESHOLD_SECS),
+            None
+        );
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 61, CLOCK_JUMP_THRESHOLD_SECS),
+            None
+        );
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 180, CLOCK_JUMP_THRESHOLD_SECS),
+            None
+        );
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 60, CLOCK_JUMP_THRESHOLD_SECS),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_clock_jump_backward() {
+        let base = 1_767_225_600u64;
+        // Observed sepcamera stale RTC restore (-9h53m = -35574s).
+        assert_eq!(
+            detect_clock_jump(base, 10, base + 10 - 35_574, CLOCK_JUMP_THRESHOLD_SECS),
+            Some(-35_574)
+        );
+        assert_eq!(
+            detect_clock_jump(base, 120, base + 59, CLOCK_JUMP_THRESHOLD_SECS),
+            Some(-61)
+        );
+        // Jump back to 1970 epoch.
+        let epoch_drift = -((base + 10) as i64);
+        assert_eq!(
+            detect_clock_jump(base, 10, 0, CLOCK_JUMP_THRESHOLD_SECS),
+            Some(epoch_drift)
+        );
+    }
+
+    #[test]
+    fn detect_clock_jump_forward() {
+        let base = 1_767_225_600u64;
+        assert_eq!(
+            detect_clock_jump(base, 10, base + 130, CLOCK_JUMP_THRESHOLD_SECS),
+            Some(120)
+        );
+        assert_eq!(
+            detect_clock_jump(base, 10, base + 3_610, CLOCK_JUMP_THRESHOLD_SECS),
+            Some(3_600)
+        );
     }
 }
