@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod sd;
 pub mod verify;
 
@@ -146,7 +147,7 @@ impl UpdateState {
 }
 
 /// Atomic file write following `tmp -> sync_all -> rename -> parent dir sync_all`.
-fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -189,7 +190,7 @@ fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_parent_dir(parent: &Path) {
+pub(crate) fn sync_parent_dir(parent: &Path) {
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
