@@ -1816,11 +1816,12 @@ fn phase_verify(opts: &RunOptions, ctx: &mut RuntimeContext, state: &mut UnitSta
         }
     }
 
+    let ssh_wait_secs = if state.reboot_triggered { 180 } else { 90 };
     println!(
-        "[info] Waiting up to 90s for SSH at {}:{}...",
+        "[info] Waiting up to {ssh_wait_secs}s for SSH at {}:{}...",
         ssh.host, ssh.port
     );
-    ssh.wait_for_ssh(Duration::from_secs(90))?;
+    ssh.wait_for_ssh(Duration::from_secs(ssh_wait_secs))?;
 
     let current_uptime = if let Some(prev_uptime) = state.pre_reboot_uptime_secs {
         Some(wait_for_uptime_reset(
