@@ -114,8 +114,7 @@ fn probe_write_readback(path: &Path, data: &[u8]) -> Result<String, ProbeError> 
         fs::create_dir_all(parent).map_err(|e| ProbeError::from_io("create dir", parent, e))?;
     }
 
-    let mut file =
-        File::create(path).map_err(|e| ProbeError::from_io("create", path, e))?;
+    let mut file = File::create(path).map_err(|e| ProbeError::from_io("create", path, e))?;
     file.write_all(data)
         .map_err(|e| ProbeError::from_io("write", path, e))?;
     file.sync_all()
@@ -393,8 +392,12 @@ pub fn try_mount_sd(paths: &UpdatePaths) -> Result<SdStatus, String> {
         return Err("no SD block device present to mount".to_string());
     }
 
-    fs::create_dir_all(&paths.sd_root)
-        .map_err(|e| format!("failed to create mount dir {}: {e}", paths.sd_root.display()))?;
+    fs::create_dir_all(&paths.sd_root).map_err(|e| {
+        format!(
+            "failed to create mount dir {}: {e}",
+            paths.sd_root.display()
+        )
+    })?;
 
     let mut last_err = String::new();
     for dev in candidates {
