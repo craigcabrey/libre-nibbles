@@ -1,3 +1,4 @@
+pub mod sd;
 pub mod verify;
 
 use std::fs::{self, File};
