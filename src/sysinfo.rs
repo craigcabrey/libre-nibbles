@@ -181,7 +181,6 @@ pub fn read_sd_fallback_active() -> bool {
     std::path::Path::new(SD_FALLBACK_FLAG_PATH).exists()
 }
 
-#[allow(dead_code)] // Consumed by update status API in upcoming tasks.
 pub fn read_sd_error() -> Option<String> {
     fs::read_to_string(SD_ERROR_PATH)
         .ok()

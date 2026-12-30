@@ -423,7 +423,6 @@ fn current_soak_secs(state: &UpdateState, binary_source: &str) -> u64 {
 }
 
 /// Validates and stages a new static ARM32 `libre-nibbles` binary for Tier 1 SD activation.
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn stage_binary(
     mgr: &UpdateManager,
     data: &[u8],
@@ -629,7 +628,6 @@ pub(crate) async fn stage_binary_inner(
 
 /// Atomically activates the staged SD binary, saves the previous SD binary for rollback,
 /// writes `.nibbles-update/pending`, touches `/tmp/libre-nibbles.restart`, and exits cleanly.
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn apply_staged(mgr: &UpdateManager) -> Result<(), (u16, String)> {
     apply_staged_inner(mgr, Path::new(TMP_RESTART_FLAG), true).await
 }
@@ -760,7 +758,6 @@ pub(crate) async fn apply_staged_inner(
 
 /// Rolls back either to `"prev_sd"` (verified previous SD binary) or `"flash"`
 /// (quarantining the active SD SHA-256 and restarting on immutable `/fm/usr/bin/libre-nibbles`).
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn rollback(mgr: &UpdateManager, target: &str) -> Result<(), (u16, String)> {
     rollback_inner(mgr, target, Path::new(TMP_RESTART_FLAG), true).await
 }
@@ -876,7 +873,6 @@ pub(crate) async fn rollback_inner(
 }
 
 /// Uploads and verifies a static ARM32 `unsquashfs` or `mksquashfs` binary into `sd_tools_dir`.
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn stage_tool(
     mgr: &UpdateManager,
     tool_name: &str,
@@ -1187,7 +1183,6 @@ async fn check_promote_preflight(
 /// Tier 2 primary path: unpacks verified backup `mtd4_CUSFM.bin`, swaps in the active SD
 /// `libre-nibbles` binary, repacks with constrained XZ settings, verifies thoroughly,
 /// copies to RAM, arms `repair.sh`, and launches detached `flash-mtd4.sh`.
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn promote_on_device(
     mgr: &UpdateManager,
     confirm: bool,
@@ -1370,7 +1365,6 @@ pub async fn promote_on_device(
 
 /// Tier 2 fallback path: validates an uploaded pre-packed `mtd4.bin` through the exact same
 /// preflight gates, SquashFS checks, RAM staging, `repair.sh` arming, and detached `flash-mtd4.sh`.
-#[allow(dead_code)] // Exposed via REST API in Task 7.
 pub async fn promote_uploaded_mtd4(
     mgr: &UpdateManager,
     data: &[u8],

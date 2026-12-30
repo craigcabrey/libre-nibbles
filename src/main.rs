@@ -429,12 +429,11 @@ async fn async_main(cli: CliArgs) {
     tokio::spawn(crate::update::promote::verify_post_flash_on_startup(
         update_mgr.clone(),
     ));
-    let _update_mgr = update_mgr;
 
     let web_shared = shared.clone();
     let web_mcu = mcu_handle.clone();
     let web_wifi = wifi_handle.clone();
-    tokio::spawn(web::run_http(web_shared, web_mcu, web_wifi));
+    tokio::spawn(web::run_http(web_shared, web_mcu, web_wifi, update_mgr));
 
     wait_for_shutdown().await;
     info!("shutdown signal received; cleaning up and exiting");

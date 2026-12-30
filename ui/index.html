@@ -67,6 +67,14 @@ pre.logs{background:var(--bg);border:1px solid var(--border);border-radius:8px;p
 .icon-del{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:8px;padding:5px 9px;cursor:pointer;font-size:12px}
 .icon-del:hover{color:var(--err);border-color:var(--err)}
 details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600}
+.upd-strip{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.upd-step{border-top:1px solid var(--border);padding-top:10px;margin-top:10px}
+.upd-step h3{margin:0 0 6px;font-size:13px}
+.gate-row{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;border-bottom:1px solid var(--border)}
+.gate-row:last-child{border-bottom:0}
+a.btn{text-decoration:none;display:inline-block;background:var(--accent);color:#fff;padding:8px 14px;border-radius:8px;font-weight:600;font-size:13px}
+a.btn.secondary{background:transparent;color:var(--text);border:1px solid var(--border)}
+a.btn.disabled{opacity:.5;pointer-events:none}
 </style>
 </head>
 <body>
@@ -215,6 +223,99 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600
       </div>
     </div>
     <div class="card">
+      <div class="row" style="border-bottom:0;padding-top:0">
+        <h2 style="margin:0">Software Updates</h2>
+        <button class="btn secondary" id="btnUpdRefresh" type="button">Refresh</button>
+      </div>
+      <div class="upd-strip">
+        <span class="mono" id="updRunning">-</span>
+        <span class="badge" id="updSource">-</span>
+        <span class="badge" id="updSdBadge">SD -</span>
+        <span class="badge" id="updRootBadge">Root -</span>
+        <span class="muted" id="updBackupAge">Backup: none</span>
+      </div>
+      <div class="warnbox" id="updSdMsg" style="display:none"></div>
+      <div class="warnbox" id="updRootMsg" style="display:none"></div>
+      <div class="warnbox" id="updQuarantineBox" style="display:none"></div>
+      <div class="muted" id="updJobLine" style="display:none;margin-bottom:8px"></div>
+      <div class="controls" id="updSdMountRow" style="display:none;margin-top:0;margin-bottom:8px">
+        <button class="btn secondary" id="btnUpdMountSd" type="button">Mount SD Card</button>
+      </div>
+
+      <div class="upd-step">
+        <h3>Step 1 — Backup &amp; Recovery</h3>
+        <div class="controls" style="margin-top:4px">
+          <button class="btn secondary" id="btnUpdBackup" type="button">Create SD Backup</button>
+          <a class="btn secondary disabled" id="lnkUpdBackupDl" href="/api/v1/update/backup/download" download>Download Backup (.tar)</a>
+        </div>
+        <div class="muted" id="updBackupDetail" style="margin-top:4px"></div>
+      </div>
+
+      <div class="upd-step">
+        <h3>Step 2 — Check for Update (Tier 1: Safe SD Update)</h3>
+        <div class="controls" style="margin-top:4px">
+          <button class="btn secondary" id="btnUpdCheck" type="button">Check for Update</button>
+          <button class="btn" id="btnUpdStageRel" type="button" disabled>Download &amp; Stage to SD</button>
+          <button class="btn" id="btnUpdApply" type="button" disabled>Apply Update (Restart on SD)</button>
+        </div>
+        <div class="muted" id="updRelInfo" style="margin-top:6px"></div>
+        <div class="muted" id="updStagedInfo" style="margin-top:4px"></div>
+        <details style="margin-top:8px">
+          <summary>Manual Binary Upload</summary>
+          <div class="controls" style="margin-top:6px">
+            <input type="file" id="updBinFile">
+            <input type="text" id="updBinSha" placeholder="Expected SHA-256 (64 hex)" style="flex:1;min-width:220px" class="mono">
+            <input type="text" id="updBinVer" placeholder="Target version (optional)" style="width:150px">
+            <label class="sw"><input type="checkbox" id="updBinClearQ"> Clear quarantine</label>
+            <button class="btn secondary" id="btnUpdUploadBin" type="button">Upload &amp; Stage</button>
+          </div>
+        </details>
+        <div class="controls" style="margin-top:8px">
+          <button class="btn secondary" id="btnUpdRbPrev" type="button" disabled>Rollback: Previous SD</button>
+          <button class="btn danger" id="btnUpdRbFlash" type="button">Rollback: Built-in Flash</button>
+        </div>
+      </div>
+
+      <div class="upd-step">
+        <details id="updPromoteDetails">
+          <summary>Step 3 — Promote to Built-In Flash (mtd4)</summary>
+          <div class="muted" style="margin:6px 0">Flashes the verified SD build into persistent built-in flash (mtd4) with automatic recovery arming.</div>
+          <div id="updGates"></div>
+          <div class="muted" id="updToolsInfo" style="margin:8px 0"></div>
+          <div class="controls" style="margin-top:4px">
+            <button class="btn secondary" id="btnUpdInstallTools" type="button" style="display:none">Install Tools from Release</button>
+          </div>
+          <details style="margin-top:6px">
+            <summary>Upload SquashFS Tool (unsquashfs / mksquashfs)</summary>
+            <div class="controls" style="margin-top:6px">
+              <select id="updToolName"><option value="unsquashfs">unsquashfs</option><option value="mksquashfs">mksquashfs</option></select>
+              <input type="file" id="updToolFile">
+              <input type="text" id="updToolSha" placeholder="Expected SHA-256" style="flex:1;min-width:200px" class="mono">
+              <button class="btn secondary" id="btnUpdUploadTool" type="button">Upload Tool</button>
+            </div>
+          </details>
+          <div class="controls" style="margin-top:8px">
+            <label class="sw"><input type="checkbox" id="updPromConfirm"> I understand this writes built-in flash (mtd4)</label>
+            <label class="sw"><input type="checkbox" id="updPromShortSoak"> Allow short soak (&lt;24h)</label>
+          </div>
+          <div class="controls">
+            <button class="btn danger" id="btnUpdPromote" type="button" disabled>Promote SD Build to Built-In Flash (mtd4)</button>
+          </div>
+          <div class="muted" id="updFlashStatus" style="margin-top:6px"></div>
+          <details style="margin-top:8px">
+            <summary>Manual mtd4.bin Upload Fallback</summary>
+            <div class="controls" style="margin-top:6px">
+              <input type="file" id="updMtdFile">
+              <input type="text" id="updMtdSha" placeholder="Expected SHA-256" style="flex:1;min-width:200px" class="mono">
+              <label class="sw"><input type="checkbox" id="updMtdConfirm"> Confirm flash</label>
+              <label class="sw"><input type="checkbox" id="updMtdShortSoak"> Short soak</label>
+              <button class="btn danger" id="btnUpdUploadMtd" type="button">Upload &amp; Flash mtd4</button>
+            </div>
+          </details>
+        </details>
+      </div>
+    </div>
+    <div class="card">
       <h2>Diagnostics</h2>
       <div class="row"><span>Fault bitmap</span><strong class="mono" id="diagFaultBitmap">0x00 (none)</strong></div>
       <div class="row"><span>Local time (ISO)</span><strong class="mono" id="diagLocalTime">-</strong></div>
@@ -305,7 +406,7 @@ function switchTab(name){
   const el=$('tab-'+name);if(el)el.classList.add('active');
   if(name==='history'){loadHistory();loadLogs();}
   if(name==='schedule')loadSchedule();
-  if(name==='settings')loadDps();
+  if(name==='settings'){loadDps();loadUpdateStatus();}
   if(name==='wifi')renderWifiFromLast();
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
@@ -551,6 +652,245 @@ $('btnSendDp').onclick=async()=>{
   }catch(e){toast(e.message);}
 };
 
+const GH_RELEASE_URL='https://api.github.com/repos/craigcabrey/libre-nibbles/releases/latest';
+let updStatus=null,updRelease=null;
+function fmtAge(ts){
+  if(!ts)return 'none';
+  const s=Math.max(0,Math.floor(Date.now()/1000-ts));
+  if(s<60)return s+'s ago';
+  if(s<3600)return Math.floor(s/60)+'m ago';
+  if(s<86400)return Math.floor(s/3600)+'h ago';
+  return Math.floor(s/86400)+'d ago';
+}
+function fmtBytes(b){
+  if(b==null)return '-';
+  if(b<1024)return b+' B';
+  if(b<1048576)return (b/1024).toFixed(1)+' KB';
+  return (b/1048576).toFixed(1)+' MB';
+}
+function sdRemediation(sd){
+  if(!sd)return '';
+  const m={missing:'Insert a FAT32 MBR microSD card (reboot or remount).',unmounted:'Card detected but not mounted — click Mount SD Card.',read_only:sd.message||'SD card is read-only; replace with a fresh FAT32 MBR card.',corrupted_or_io_error:'SD I/O probe failed; check or replace card.',insufficient_space:sd.message||'Free space below minimum requirement.'};
+  return m[sd.health]||'';
+}
+async function sha256Hex(buf){
+  if(!crypto?.subtle?.digest)return null;
+  const h=await crypto.subtle.digest('SHA-256',buf);
+  return Array.from(new Uint8Array(h)).map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+function renderUpdateStatus(d){
+  updStatus=d;
+  const r=d.running||{};
+  $('updRunning').textContent=`v${r.version||'?'} (${r.build_sha||'?'})`;
+  const src=r.binary_source||'unknown';
+  setBadge($('updSource'),src==='sd'?'SD card':(src==='flash'?'Built-in flash':src),(src==='sd'||src==='flash')?'ok':'warn');
+  const sd=d.sd||{};
+  const sdOk=sd.health==='healthy';
+  const sdTxt=sdOk?`SD OK (${fmtBytes(sd.free_bytes)} free)`:`SD: ${sd.health||'unknown'}`;
+  setBadge($('updSdBadge'),sdTxt,sdOk?'ok':(sd.health==='unmounted'?'warn':'err'));
+  const sdRem=sdOk?'':(sdRemediation(sd)||d.sd_error||'');
+  const sdMsg=$('updSdMsg');
+  if(sdRem){sdMsg.textContent=sdRem+(d.sd_error&&!sdRem.includes(d.sd_error)?' · '+d.sd_error:'');sdMsg.style.display='block';}
+  else{sdMsg.style.display='none';}
+  $('updSdMountRow').style.display=sd.health==='unmounted'?'flex':'none';
+  const ri=d.root_integrity||{};
+  setBadge($('updRootBadge'),ri.ok?'Root OK':'Root FAIL',ri.ok?'ok':'err');
+  const rootMsg=$('updRootMsg');
+  if(!ri.ok){
+    const bad=(ri.checks||[]).filter(c=>!c.ok).map(c=>`${c.name}: ${c.detail}`);
+    rootMsg.textContent='Root integrity issue — '+bad.join('; ');rootMsg.style.display='block';
+  }else{rootMsg.style.display='none';}
+  const q=d.quarantine||[];
+  const qb=$('updQuarantineBox');
+  if(q.length){
+    qb.innerHTML=`${q.length} quarantined SD build(s): <span class="mono">${esc(q.map(x=>x.slice(0,12)).join(', '))}</span> <button class="btn secondary" type="button" id="btnUpdClearQ" style="padding:3px 8px;margin-left:6px">Clear Quarantine</button>`;
+    qb.style.display='block';
+    $('btnUpdClearQ').onclick=async()=>{try{await api('/api/v1/update/quarantine/clear',{method:'POST',body:'{}'});toast('Quarantine cleared');loadUpdateStatus();}catch(e){toast(e.message);}};
+  }else{qb.style.display='none';}
+  const bk=d.latest_backup;
+  $('updBackupAge').textContent=bk?`Backup: ${fmtAge(bk.created_at_unix)}`:'Backup: none';
+  $('updBackupDetail').textContent=bk?`Latest: ${bk.id} (${fmtBytes(bk.total_bytes)}, mtd4 ${bk.mtd4_sha256.slice(0,12)})`:'Create a verified SD backup before staging updates.';
+  $('lnkUpdBackupDl').classList.toggle('disabled',!bk);
+  const stg=d.state?.staged;
+  $('btnUpdApply').disabled=!stg||!sdOk||!!d.busy;
+  $('updStagedInfo').textContent=stg?`Staged on SD: ${stg.version||'?'} (${fmtBytes(stg.size_bytes)}, sha256 ${stg.sha256.slice(0,12)})`:'No binary staged on SD.';
+  $('btnUpdRbPrev').disabled=!d.prev_sd_available||!sdOk||!!d.busy;
+  const jl=$('updJobLine');
+  if(d.job){jl.textContent=`Active job: ${d.job.op} — ${d.job.phase}${d.job.detail?' ('+d.job.detail+')':''}`;jl.style.display='block';}
+  else{jl.style.display='none';}
+  const gates=d.promote?.gates||[];
+  $('updGates').innerHTML=gates.map(g=>`<div class="gate-row"><span class="badge ${g.ok?'ok':'err'}">${g.ok?'OK':'FAIL'}</span><strong>${esc(g.name)}</strong><span class="muted">${esc(g.detail)}${g.overridable?' (overridable)':''}</span></div>`).join('');
+  const t=d.tools||{};
+  $('updToolsInfo').textContent=`Tools: unsquashfs=${t.unsquashfs?'OK':'missing'} · mksquashfs=${t.mksquashfs?'OK':'missing'} · repair.sh=${t.repair_armed?'ARMED':(t.repair_disabled?'disabled (ready)':'missing')}`;
+  const lf=d.state?.last_flash_result;
+  $('updFlashStatus').textContent=lf?`Last flash: ${lf.state}${lf.target_version?' ('+lf.target_version+')':''}${lf.detail?' — '+lf.detail:''}`:'';
+  updatePromoteBtn();
+}
+function updatePromoteBtn(){
+  const conf=$('updPromConfirm').checked;
+  const shortOk=$('updPromShortSoak').checked;
+  const gates=updStatus?.promote?.gates||[];
+  const ready=gates.length===8&&gates.every(g=>g.ok||(shortOk&&g.overridable));
+  const t=updStatus?.tools||{};
+  $('btnUpdPromote').disabled=!(conf&&ready&&t.unsquashfs&&t.mksquashfs)||!!updStatus?.busy;
+}
+$('updPromConfirm').onchange=updatePromoteBtn;
+$('updPromShortSoak').onchange=updatePromoteBtn;
+async function loadUpdateStatus(){
+  try{
+    const r=await fetch('/api/v1/update/status');
+    if(r.ok)renderUpdateStatus(await r.json());
+  }catch(_){}
+}
+$('btnUpdRefresh').onclick=loadUpdateStatus;
+$('btnUpdMountSd').onclick=async()=>{
+  try{await api('/api/v1/update/sd/mount',{method:'POST'});toast('SD card mounted');loadUpdateStatus();}
+  catch(e){toast('Mount failed: '+e.message);loadUpdateStatus();}
+};
+$('btnUpdBackup').onclick=async()=>{
+  $('btnUpdBackup').disabled=true;
+  try{const r=await api('/api/v1/update/backup',{method:'POST'});toast('Backup created: '+r.backup.id);loadUpdateStatus();}
+  catch(e){toast('Backup failed: '+e.message);}
+  finally{$('btnUpdBackup').disabled=false;}
+};
+function parseSums(txt){
+  const m={};
+  for(const line of String(txt||'').split('\n')){
+    const parts=line.trim().split(/\s+/);
+    if(parts.length>=2&&/^[0-9a-fA-F]{64}$/.test(parts[0]))m[parts[1].replace(/^\*/,'')]=parts[0].toLowerCase();
+  }
+  return m;
+}
+$('btnUpdCheck').onclick=async()=>{
+  $('updRelInfo').textContent='Checking GitHub Releases…';
+  $('btnUpdStageRel').disabled=true;
+  $('btnUpdInstallTools').style.display='none';
+  try{
+    const r=await fetch(GH_RELEASE_URL);
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const rel=await r.json();
+    const assets={};
+    (rel.assets||[]).forEach(a=>assets[a.name]=a);
+    const sumsAsset=assets['SHA256SUMS'];
+    const binAsset=assets['libre-nibbles-armv7-musl'];
+    if(!sumsAsset||!binAsset)throw new Error('Release missing libre-nibbles-armv7-musl or SHA256SUMS');
+    const sr=await fetch(sumsAsset.browser_download_url);
+    if(!sr.ok)throw new Error('SHA256SUMS HTTP '+sr.status);
+    const sums=parseSums(await sr.text());
+    const binSha=sums['libre-nibbles-armv7-musl'];
+    if(!binSha)throw new Error('SHA256SUMS missing libre-nibbles-armv7-musl');
+    const ver=String(rel.tag_name||'').replace(/^v/,'');
+    updRelease={ver,binAsset,binSha,sums,unsq:assets['unsquashfs-armv7-musl'],mksq:assets['mksquashfs-armv7-musl']};
+    $('updRelInfo').textContent=`Latest release: ${rel.tag_name} (sha256 ${binSha.slice(0,12)}…)`;
+    $('btnUpdStageRel').disabled=false;
+    if(updRelease.unsq&&updRelease.mksq&&sums['unsquashfs-armv7-musl']&&sums['mksquashfs-armv7-musl']){
+      $('btnUpdInstallTools').style.display='inline-block';
+    }
+  }catch(e){
+    updRelease=null;
+    $('updRelInfo').textContent=`Offline or unable to reach GitHub Releases (${e.message}). Use Manual Binary Upload below.`;
+  }
+};
+async function postRaw(url,buf,hdrs){
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/octet-stream',...hdrs},body:buf});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+$('btnUpdStageRel').onclick=async()=>{
+  if(!updRelease)return;
+  $('btnUpdStageRel').disabled=true;
+  try{
+    $('updRelInfo').textContent='Downloading release binary…';
+    const r=await fetch(updRelease.binAsset.browser_download_url);
+    if(!r.ok)throw new Error('download HTTP '+r.status);
+    const buf=await r.arrayBuffer();
+    const got=await sha256Hex(buf);
+    if(got&&got!==updRelease.binSha)throw new Error('browser SHA-256 mismatch');
+    const note=got?'Browser & device SHA-256 verified':'Device verifying SHA-256 (WebCrypto unavailable over HTTP)';
+    $('updRelInfo').textContent=`Staging to SD (${note})…`;
+    await postRaw('/api/v1/update/stage',buf,{'X-Expected-Sha256':updRelease.binSha,'X-Target-Version':updRelease.ver});
+    toast('Staged '+updRelease.ver+' on SD');
+    $('updRelInfo').textContent=`Staged ${updRelease.ver} (${note}).`;
+    loadUpdateStatus();
+  }catch(e){toast('Stage failed: '+e.message);$('updRelInfo').textContent='Stage failed: '+e.message;}
+  finally{$('btnUpdStageRel').disabled=!updRelease;}
+};
+$('btnUpdUploadBin').onclick=async()=>{
+  const f=$('updBinFile').files[0],sha=$('updBinSha').value.trim();
+  if(!f||!sha){toast('Select binary file and enter SHA-256');return;}
+  try{
+    const buf=await f.arrayBuffer();
+    const got=await sha256Hex(buf);
+    if(got&&got!==sha.toLowerCase())throw new Error('SHA-256 mismatch');
+    const hdrs={'X-Expected-Sha256':sha};
+    const ver=$('updBinVer').value.trim();
+    if(ver)hdrs['X-Target-Version']=ver;
+    if($('updBinClearQ').checked)hdrs['X-Clear-Quarantine']='true';
+    await postRaw('/api/v1/update/stage',buf,hdrs);
+    toast('Binary staged on SD');loadUpdateStatus();
+  }catch(e){toast('Upload failed: '+e.message);}
+};
+$('btnUpdApply').onclick=async()=>{
+  if(!confirm('Restart daemon using the staged SD binary?'))return;
+  try{await api('/api/v1/update/apply',{method:'POST'});toast('Restarting on staged SD binary…');}
+  catch(e){toast('Apply failed: '+e.message);}
+};
+$('btnUpdRbPrev').onclick=async()=>{
+  if(!confirm('Rollback to previous SD binary and restart?'))return;
+  try{await api('/api/v1/update/rollback',{method:'POST',body:JSON.stringify({target:'prev_sd'})});toast('Rolling back to previous SD…');}
+  catch(e){toast('Rollback failed: '+e.message);}
+};
+$('btnUpdRbFlash').onclick=async()=>{
+  if(!confirm('Quarantine active SD build and restart on built-in flash?'))return;
+  try{await api('/api/v1/update/rollback',{method:'POST',body:JSON.stringify({target:'flash'})});toast('Rolling back to built-in flash…');}
+  catch(e){toast('Rollback failed: '+e.message);}
+};
+$('btnUpdUploadTool').onclick=async()=>{
+  const name=$('updToolName').value,f=$('updToolFile').files[0],sha=$('updToolSha').value.trim();
+  if(!f||!sha){toast('Select tool file and enter SHA-256');return;}
+  try{
+    const buf=await f.arrayBuffer();
+    await postRaw('/api/v1/update/tools',buf,{'X-Tool-Name':name,'X-Expected-Sha256':sha});
+    toast(name+' installed on SD');loadUpdateStatus();
+  }catch(e){toast('Tool upload failed: '+e.message);}
+};
+$('btnUpdInstallTools').onclick=async()=>{
+  if(!updRelease)return;
+  try{
+    for(const [name,asset,key] of [['unsquashfs',updRelease.unsq,'unsquashfs-armv7-musl'],['mksquashfs',updRelease.mksq,'mksquashfs-armv7-musl']]){
+      const r=await fetch(asset.browser_download_url);
+      if(!r.ok)throw new Error(name+' HTTP '+r.status);
+      const buf=await r.arrayBuffer();
+      const sha=updRelease.sums[key];
+      const got=await sha256Hex(buf);
+      if(got&&got!==sha)throw new Error(name+' SHA-256 mismatch');
+      await postRaw('/api/v1/update/tools',buf,{'X-Tool-Name':name,'X-Expected-Sha256':sha});
+    }
+    toast('SquashFS tools installed');loadUpdateStatus();
+  }catch(e){toast('Tool install failed: '+e.message);}
+};
+$('btnUpdPromote').onclick=async()=>{
+  if(!$('updPromConfirm').checked)return;
+  if(!confirm('Flash SD build into built-in flash (mtd4)? Feeder will reboot after flash.'))return;
+  try{
+    await api('/api/v1/update/promote',{method:'POST',body:JSON.stringify({confirm:true,allow_short_soak:$('updPromShortSoak').checked})});
+    toast('Flash promotion started — feeder will reboot shortly');loadUpdateStatus();
+  }catch(e){toast('Promote failed: '+e.message);}
+};
+$('btnUpdUploadMtd').onclick=async()=>{
+  const f=$('updMtdFile').files[0],sha=$('updMtdSha').value.trim();
+  if(!f||!sha||!$('updMtdConfirm').checked){toast('Select mtd4.bin, enter SHA-256, and confirm flash');return;}
+  if(!confirm('Flash uploaded mtd4.bin into built-in flash?'))return;
+  try{
+    const buf=await f.arrayBuffer();
+    const hdrs={'X-Expected-Sha256':sha,'X-Confirm':'true'};
+    if($('updMtdShortSoak').checked)hdrs['X-Allow-Short-Soak']='true';
+    await postRaw('/api/v1/update/promote/upload',buf,hdrs);
+    toast('mtd4 flash started — feeder will reboot shortly');loadUpdateStatus();
+  }catch(e){toast('mtd4 upload failed: '+e.message);}
+};
+
 if(location.hash==='#wifi'){wifiAutoFocused=true;switchTab('wifi');}
 loadStatus();
 loadSchedule();
@@ -559,6 +899,14 @@ es.onmessage=ev=>{
   try{const e=JSON.parse(ev.data);if(e.type==='schedule_updated')loadSchedule();}catch(_){}
   loadStatus();
 };
+es.addEventListener('update_progress',ev=>{
+  try{
+    const j=JSON.parse(ev.data);
+    const jl=$('updJobLine');
+    jl.textContent=`Active job: ${j.op} — ${j.phase}${j.detail?' ('+j.detail+')':''}`;
+    jl.style.display='block';
+  }catch(_){}
+});
 setInterval(loadStatus,15000);
 </script>
 </body>

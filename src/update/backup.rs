@@ -710,7 +710,6 @@ fn prune_old_backups(backups_dir: &Path, protect_id: &str) {
 /// Creates a verified full-flash SD backup (`mtd0..mtd5`, `ext_etc.tar`, `manifest.json`,
 /// `SHA256SUMS`), writes `/mnt/s0/mf_repair/repair.sh.disabled`, and prunes old backups
 /// keeping the newest 3 plus the oldest baseline backup.
-#[allow(dead_code)] // Called by /api/v1/update/backup in upcoming task.
 pub fn create_backup(
     paths: &UpdatePaths,
     version: &str,
@@ -934,7 +933,6 @@ pub(crate) fn create_backup_with_mtd_dir(
 }
 
 /// Returns the newest verified backup under `paths.sd_backups_dir`, if any.
-#[allow(dead_code)] // Called by /api/v1/update/status, download, and promote in upcoming tasks.
 pub fn find_latest_verified_backup(paths: &UpdatePaths) -> Option<BackupSummary> {
     let read_dir = fs::read_dir(&paths.sd_backups_dir).ok()?;
     let mut best: Option<(u64, String, PathBuf, BackupManifest)> = None;
@@ -977,9 +975,8 @@ pub fn find_latest_verified_backup(paths: &UpdatePaths) -> Option<BackupSummary>
     })
 }
 
-/// Serializes a backup directory into an uncompressed POSIX ustar archive.
-#[allow(dead_code)] // Called by /api/v1/update/backup/download in upcoming task.
-pub fn stream_backup_tar(backup_dir: &Path) -> Result<Vec<u8>, String> {
+/// Streams a backup directory as an uncompressed POSIX ustar archive to `writer`.
+pub fn write_backup_tar_to<W: Write>(backup_dir: &Path, writer: W) -> Result<u64, String> {
     if !backup_dir.is_dir() {
         return Err(format!(
             "backup directory does not exist: {}",
@@ -998,8 +995,7 @@ pub fn stream_backup_tar(backup_dir: &Path) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("iterate {} failed: {e}", backup_dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
 
-    let mut out = Vec::new();
-    let mut writer = UstarWriter::new(&mut out);
+    let mut tar = UstarWriter::new(writer);
     for entry in entries {
         let path = entry.path();
         if !path.is_file() {
@@ -1009,14 +1005,21 @@ pub fn stream_backup_tar(backup_dir: &Path) -> Result<Vec<u8>, String> {
         let mode = fs::metadata(&path)
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or(0o644);
-        writer.append_file(&format!("{root_name}/{name}"), &path, mode)?;
+        tar.append_file(&format!("{root_name}/{name}"), &path, mode)?;
     }
-    let (_, _, _) = writer.finish()?;
+    let (_, bytes_written, _) = tar.finish()?;
+    Ok(bytes_written)
+}
+
+/// Serializes a backup directory into an uncompressed POSIX ustar archive.
+#[allow(dead_code)] // Retained for unit tests; HTTP download uses write_backup_tar_to.
+pub fn stream_backup_tar(backup_dir: &Path) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let _ = write_backup_tar_to(backup_dir, &mut out)?;
     Ok(out)
 }
 
 /// Arms `/mnt/s0/mf_repair/repair.sh` by renaming `repair.sh.disabled` -> `repair.sh`.
-#[allow(dead_code)] // Called by Tier 2 promote in upcoming task.
 pub fn arm_repair_script(paths: &UpdatePaths) -> Result<(), String> {
     let disabled = paths.sd_repair_dir.join(REPAIR_SCRIPT_DISABLED);
     let armed = paths.sd_repair_dir.join(REPAIR_SCRIPT_ARMED);
@@ -1038,7 +1041,6 @@ pub fn arm_repair_script(paths: &UpdatePaths) -> Result<(), String> {
 }
 
 /// Disarms `/mnt/s0/mf_repair/repair.sh` by renaming `repair.sh` -> `repair.sh.disabled`.
-#[allow(dead_code)] // Called by post-flash verification and abort paths in upcoming task.
 pub fn disarm_repair_script(paths: &UpdatePaths) -> Result<(), String> {
     let disabled = paths.sd_repair_dir.join(REPAIR_SCRIPT_DISABLED);
     let armed = paths.sd_repair_dir.join(REPAIR_SCRIPT_ARMED);

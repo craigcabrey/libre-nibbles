@@ -24,11 +24,9 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const MOUNT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Minimum free space on `/mnt/s0` required for Tier 1 (daemon binary) updates.
-#[allow(dead_code)] // Consumed by staging/api handlers in upcoming tasks.
 pub const TIER1_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Minimum free space on `/mnt/s0` required for Tier 2 (flash/backup) updates.
-#[allow(dead_code)] // Consumed by backup/flash/api handlers in upcoming tasks.
 pub const TIER2_MIN_FREE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,7 +167,6 @@ fn probe_write_readback(path: &Path, data: &[u8]) -> Result<String, ProbeError> 
 
 /// Writes `data` to `path`, calls `sync_all`, reads the file back byte-for-byte to verify it,
 /// and returns its lowercase SHA-256 hex digest.
-#[allow(dead_code)] // Consumed by backup/staging tasks in upcoming update commits.
 pub fn write_fsync_readback_verify(path: &Path, data: &[u8]) -> Result<String, String> {
     probe_write_readback(path, data).map_err(|e| e.message)
 }
@@ -385,7 +382,6 @@ fn run_mount_with_timeout(device: &Path, target: &Path, timeout: Duration) -> Re
 
 /// Attempts to mount the first present SD block device (`mmcblk0p1`, fallback `mmcblk0`)
 /// as FAT32 with `rw,sync` within a 5s bounded wait, then re-classifies health.
-#[allow(dead_code)] // Consumed by update/mount API handlers in upcoming tasks.
 pub fn try_mount_sd(paths: &UpdatePaths) -> Result<SdStatus, String> {
     let candidates: Vec<&Path> = paths
         .mmc_devs

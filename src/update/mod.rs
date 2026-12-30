@@ -19,7 +19,6 @@ use crate::sysinfo;
 use crate::update::verify::normalize_sha256_hex;
 
 /// All filesystem paths touched by the two-tier update subsystem.
-#[allow(dead_code)] // Fields are consumed across upcoming update tasks (sd/backup/promote/api).
 #[derive(Debug, Clone)]
 pub struct UpdatePaths {
     pub ext_dir: PathBuf,
@@ -29,6 +28,7 @@ pub struct UpdatePaths {
     pub sd_root: PathBuf,
     pub sd_active_bin: PathBuf,
     pub sd_active_sha: PathBuf,
+    #[allow(dead_code)] // Convenience base path kept for diagnostics/tests.
     pub sd_update_dir: PathBuf,
     pub sd_staging: PathBuf,
     pub sd_prev_dir: PathBuf,
@@ -52,7 +52,6 @@ pub struct UpdatePaths {
 }
 
 impl UpdatePaths {
-    #[allow(dead_code)] // Used by main.rs and web/api.rs in upcoming tasks.
     pub fn default_device() -> Self {
         let ext_dir = PathBuf::from("/ext/etc/libre-nibbles");
         let sd_root = PathBuf::from("/mnt/s0");
@@ -139,7 +138,6 @@ impl UpdateState {
         }
     }
 
-    #[allow(dead_code)] // Called by backup/promote handlers in upcoming tasks.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("failed to serialize update state: {e}"))?;
@@ -214,7 +212,6 @@ pub fn read_quarantine(path: &Path) -> Vec<String> {
 }
 
 /// Appends a validated lowercase SHA-256 hash to `sd_quarantine.txt` if not already present.
-#[allow(dead_code)] // Called by promote/rollback/api handlers in upcoming tasks.
 pub fn append_quarantine(path: &Path, hash: &str) -> Result<(), String> {
     let normalized = normalize_sha256_hex(hash)?;
     let mut entries = read_quarantine(path);
@@ -229,7 +226,6 @@ pub fn append_quarantine(path: &Path, hash: &str) -> Result<(), String> {
 
 /// Removes one hash (or all hashes when `target` is `None`) from `sd_quarantine.txt`.
 /// Returns the number of entries removed.
-#[allow(dead_code)] // Called by quarantine clear API handler in upcoming tasks.
 pub fn clear_quarantine(path: &Path, target: Option<&str>) -> Result<usize, String> {
     let entries = read_quarantine(path);
     match target {
@@ -516,13 +512,11 @@ struct UpdateManagerInner {
     job: Mutex<Option<UpdateJob>>,
 }
 
-#[allow(dead_code)] // Wired into main.rs and web/api.rs in upcoming tasks.
 #[derive(Clone)]
 pub struct UpdateManager {
     inner: Arc<UpdateManagerInner>,
 }
 
-#[allow(dead_code)] // Methods consumed across upcoming update tasks (backup/promote/api).
 impl UpdateManager {
     pub fn new(paths: UpdatePaths, shared: SharedState) -> Self {
         Self {
