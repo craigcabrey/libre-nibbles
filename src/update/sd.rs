@@ -254,9 +254,11 @@ pub fn classify_sd(paths: &UpdatePaths, min_free_bytes: u64) -> SdStatus {
         };
     }
 
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let probe_path = paths
         .sd_staging
-        .join(format!(".probe_{}", std::process::id()));
+        .join(format!(".probe_{}_{seq}", std::process::id()));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -557,10 +559,12 @@ rootfs / rootfs rw 0 0
         assert!(status.free_bytes.unwrap() >= 1024);
         assert!(status.total_bytes.unwrap() >= status.free_bytes.unwrap());
         // Probe file must be cleaned up.
-        let probe_path = paths
-            .sd_staging
-            .join(format!(".probe_{}", std::process::id()));
-        assert!(!probe_path.exists());
+        let leftover: Vec<_> = fs::read_dir(&paths.sd_staging)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".probe_"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover probe files: {leftover:?}");
 
         // Insufficient space when demanding u64::MAX.
         let status = classify_sd(&paths, u64::MAX);
