@@ -23,16 +23,112 @@ jobs:
         run: cargo test
       - name: Build static ARMv7 musl binary
         run: ./cross/build-armv7.sh
+      - name: Build static ARMv7 musl squashfs-tools
+        env:
+          XZ_VERSION: "5.8.5"
+          XZ_SHA256: "7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789"
+          SQFS_VERSION: "4.7.5"
+          SQFS_SHA256: "547b7b7f4d2e44bf91b6fc554664850c69563701deab9fd9cd7e21f694c88ea6"
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP:-/tmp}/squashfs-tools-armv7"
+          SYSROOT="$WORK/sysroot"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/bin" "$SYSROOT" dist
+
+          # Wrap zig subcommands so autotools and Makefiles handle multi-word tools cleanly.
+          cat > "$WORK/bin/arm-cc" <<'EOF'
+          #!/bin/sh
+          exec zig cc -target arm-linux-musleabihf "$@"
+          EOF
+          cat > "$WORK/bin/arm-ar" <<'EOF'
+          #!/bin/sh
+          exec zig ar "$@"
+          EOF
+          cat > "$WORK/bin/arm-ranlib" <<'EOF'
+          #!/bin/sh
+          exec zig ranlib "$@"
+          EOF
+          chmod +x "$WORK/bin/arm-cc" "$WORK/bin/arm-ar" "$WORK/bin/arm-ranlib"
+
+          cd "$WORK"
+          curl -fsSL -o xz.tar.gz "https://github.com/tukaani-project/xz/releases/download/v${XZ_VERSION}/xz-${XZ_VERSION}.tar.gz"
+          echo "${XZ_SHA256}  xz.tar.gz" | sha256sum -c -
+          curl -fsSL -o sqfs.tar.gz "https://github.com/plougher/squashfs-tools/archive/refs/tags/${SQFS_VERSION}.tar.gz"
+          echo "${SQFS_SHA256}  sqfs.tar.gz" | sha256sum -c -
+
+          tar -xzf xz.tar.gz
+          tar -xzf sqfs.tar.gz
+
+          # Build static liblzma only for XZ support inside squashfs-tools.
+          cd "$WORK/xz-${XZ_VERSION}"
+          ./configure \
+            --host=arm-linux-musleabihf \
+            --prefix="$SYSROOT" \
+            --enable-static \
+            --disable-shared \
+            --disable-xz \
+            --disable-xzdec \
+            --disable-lzmadec \
+            --disable-lzmainfo \
+            --disable-lzma-links \
+            --disable-scripts \
+            --disable-doc \
+            --disable-nls \
+            --disable-symbol-versions \
+            CC="$WORK/bin/arm-cc" \
+            AR="$WORK/bin/arm-ar" \
+            RANLIB="$WORK/bin/arm-ranlib" \
+            CFLAGS="-O2"
+          make -C src/liblzma -j"$(nproc)"
+          make -C src/liblzma install
+
+          # Build static ARMv7 musl unsquashfs and mksquashfs (XZ only; no gzip/zstd/lz4/lzo).
+          cd "$WORK/squashfs-tools-${SQFS_VERSION}/squashfs-tools"
+          make -j"$(nproc)" \
+            CONFIG=1 \
+            CC="$WORK/bin/arm-cc" \
+            XZ_SUPPORT=1 \
+            GZIP_SUPPORT=0 \
+            ZSTD_SUPPORT=0 \
+            LZ4_SUPPORT=0 \
+            LZO_SUPPORT=0 \
+            COMP_DEFAULT=xz \
+            XATTR_SUPPORT=0 \
+            XATTR_OS_SUPPORT=0 \
+            EXTRA_CFLAGS="-I$SYSROOT/include" \
+            EXTRA_LDFLAGS="-L$SYSROOT/lib" \
+            LDFLAGS="-static" \
+            mksquashfs unsquashfs
+
+          for bin in unsquashfs mksquashfs; do
+            FILE_INFO="$(file "$bin")"
+            echo "==> $bin: $FILE_INFO"
+            if ! echo "$FILE_INFO" | grep -qiE "ELF 32-bit.*ARM.*EABI5.*statically linked|ELF 32-bit.*ARM.*static"; then
+              echo "ERROR: $bin is not a static 32-bit ARM ELF!" >&2
+              exit 1
+            fi
+          done
+
+          cp unsquashfs "$GITHUB_WORKSPACE/dist/unsquashfs-armv7-musl"
+          cp mksquashfs "$GITHUB_WORKSPACE/dist/mksquashfs-armv7-musl"
+          rm -rf "$WORK"
       - name: Stage release artifacts
         run: |
           mkdir -p dist
           cp target/armv7-unknown-linux-musleabihf/release/libre-nibbles dist/libre-nibbles-armv7-musl
           xz -c -9 dist/libre-nibbles-armv7-musl > dist/libre-nibbles-armv7-musl.xz
-          (cd dist && sha256sum libre-nibbles-armv7-musl libre-nibbles-armv7-musl.xz > SHA256SUMS)
+          (cd dist && sha256sum \
+            libre-nibbles-armv7-musl \
+            libre-nibbles-armv7-musl.xz \
+            unsquashfs-armv7-musl \
+            mksquashfs-armv7-musl > SHA256SUMS)
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             dist/libre-nibbles-armv7-musl
             dist/libre-nibbles-armv7-musl.xz
+            dist/unsquashfs-armv7-musl
+            dist/mksquashfs-armv7-musl
             dist/SHA256SUMS
