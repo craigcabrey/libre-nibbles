@@ -32,6 +32,23 @@ jobs:
       - name: Shell syntax check
         run: sh -n deploy/*.sh cross/*.sh
 
+  check-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/pf11-root -> target
+      - name: Check formatting
+        run: cargo fmt --check --manifest-path tools/pf11-root/Cargo.toml
+      - name: Clippy
+        run: cargo clippy --all-targets --manifest-path tools/pf11-root/Cargo.toml -- -D warnings
+      - name: Tests
+        run: cargo test --manifest-path tools/pf11-root/Cargo.toml
+
   build-armv7:
     needs: check
     runs-on: ubuntu-latest

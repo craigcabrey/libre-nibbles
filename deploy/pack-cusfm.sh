@@ -1,12 +1,90 @@
 #!/bin/sh
-# Repack stock mtd4 (CUSFM) SquashFS image with libre-nibbles baked into /fm/usr/bin/libre-nibbles.
-# Usage: deploy/pack-cusfm.sh [stock-mtd4.bin] [armv7-libre-nibbles-bin] [output-sqsh]
+# Repack stock mtd4 (CUSFM) SquashFS image with libre-nibbles and/or a replacement sepcamera binary.
+# Usage:
+#   deploy/pack-cusfm.sh [stock-mtd4.bin] [armv7-libre-nibbles-bin] [output-sqsh] [optional-sepcamera-bin]
+#   deploy/pack-cusfm.sh --sepcamera <path> [stock-mtd4.bin] [armv7-libre-nibbles-bin] [output-sqsh]
+# Pass "" for [armv7-libre-nibbles-bin] (or omit positional args with --sepcamera) to swap only sepcamera.
 
 set -eu
 
-STOCK="${1:-$HOME/pf11_backups/mtd4_CUSFM.bin}"
-BIN="${2:-target/armv7-unknown-linux-musleabihf/release/libre-nibbles}"
-OUT="${3:-target/mtd4_CUSFM_libre_nibbles.sqsh}"
+SEPCAMERA=""
+POS_COUNT=0
+POS1=""
+POS2=""
+POS3=""
+POS4=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --sepcamera)
+            if [ "$#" -lt 2 ]; then
+                echo "ERROR: --sepcamera requires a file path" >&2
+                exit 1
+            fi
+            SEPCAMERA="$2"
+            shift 2
+            ;;
+        --sepcamera=*)
+            SEPCAMERA="${1#--sepcamera=}"
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,6p' "$0"
+            exit 0
+            ;;
+        --)
+            shift
+            while [ "$#" -gt 0 ]; do
+                POS_COUNT=$((POS_COUNT + 1))
+                case "$POS_COUNT" in
+                    1) POS1="$1" ;;
+                    2) POS2="$1" ;;
+                    3) POS3="$1" ;;
+                    4) POS4="$1" ;;
+                    *) echo "ERROR: unexpected extra argument: $1" >&2; exit 1 ;;
+                esac
+                shift
+            done
+            break
+            ;;
+        -*)
+            echo "ERROR: unknown option: $1" >&2
+            exit 1
+            ;;
+        *)
+            POS_COUNT=$((POS_COUNT + 1))
+            case "$POS_COUNT" in
+                1) POS1="$1" ;;
+                2) POS2="$1" ;;
+                3) POS3="$1" ;;
+                4) POS4="$1" ;;
+                *) echo "ERROR: unexpected extra argument: $1" >&2; exit 1 ;;
+            esac
+            shift
+            ;;
+    esac
+done
+
+STOCK="${POS1:-$HOME/pf11_backups/mtd4_CUSFM.bin}"
+if [ -n "$POS2" ]; then
+    BIN="$POS2"
+elif [ -n "$SEPCAMERA" ] && [ "$POS_COUNT" -lt 2 ]; then
+    BIN=""
+elif [ -n "$SEPCAMERA" ] && [ -z "$POS2" ]; then
+    BIN=""
+else
+    BIN="target/armv7-unknown-linux-musleabihf/release/libre-nibbles"
+fi
+if [ -n "$POS3" ]; then
+    OUT="$POS3"
+elif [ -n "$BIN" ]; then
+    OUT="target/mtd4_CUSFM_libre_nibbles.sqsh"
+else
+    OUT="target/mtd4_CUSFM_custom.sqsh"
+fi
+if [ -z "$SEPCAMERA" ] && [ -n "$POS4" ]; then
+    SEPCAMERA="$POS4"
+fi
 MAX_BYTES=12124160 # 0xB90000
 
 for cmd in unsquashfs mksquashfs; do
@@ -21,8 +99,18 @@ if [ ! -f "$STOCK" ]; then
     exit 1
 fi
 
-if [ ! -f "$BIN" ]; then
+if [ -z "$BIN" ] && [ -z "$SEPCAMERA" ]; then
+    echo "ERROR: provide a libre-nibbles binary and/or --sepcamera <path>" >&2
+    exit 1
+fi
+
+if [ -n "$BIN" ] && [ ! -f "$BIN" ]; then
     echo "ERROR: armv7 binary not found: $BIN" >&2
+    exit 1
+fi
+
+if [ -n "$SEPCAMERA" ] && [ ! -f "$SEPCAMERA" ]; then
+    echo "ERROR: sepcamera binary not found: $SEPCAMERA" >&2
     exit 1
 fi
 
@@ -49,9 +137,17 @@ rm -f \
     "$ROOTFS/usr/bin/p2papp" \
     "$ROOTFS/system/bin/guide"
 
-echo "==> Installing libre-nibbles binary"
-cp "$BIN" "$ROOTFS/usr/bin/libre-nibbles"
-chmod 755 "$ROOTFS/usr/bin/libre-nibbles"
+if [ -n "$SEPCAMERA" ]; then
+    echo "==> Replacing /usr/bin/sepcamera with $SEPCAMERA"
+    cp "$SEPCAMERA" "$ROOTFS/usr/bin/sepcamera"
+    chmod 755 "$ROOTFS/usr/bin/sepcamera"
+fi
+
+if [ -n "$BIN" ]; then
+    echo "==> Installing libre-nibbles binary"
+    cp "$BIN" "$ROOTFS/usr/bin/libre-nibbles"
+    chmod 755 "$ROOTFS/usr/bin/libre-nibbles"
+fi
 
 OUT_DIR="$(dirname "$OUT")"
 mkdir -p "$OUT_DIR"
@@ -67,7 +163,7 @@ fi
 
 echo "==> Verifying contents"
 LISTING="$(unsquashfs -ll "$OUT")"
-if ! printf '%s\n' "$LISTING" | grep -q 'usr/bin/libre-nibbles'; then
+if [ -n "$BIN" ] && ! printf '%s\n' "$LISTING" | grep -q 'usr/bin/libre-nibbles'; then
     echo "ERROR: verification failed: usr/bin/libre-nibbles missing" >&2
     exit 1
 fi

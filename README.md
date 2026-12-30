@@ -43,6 +43,87 @@ By default, `libre-nibbles` talks directly to the companion MCU over `/dev/ttyS2
 > [!NOTE]
 > An experimental `transport = "sepcam_ipc"` backend (`/tmp/.SDK_IPC_LINK`) is also included for reference, though direct `uart` is strongly recommended.
 
+## Rooting a Stock Feeder (`pf11-root`)
+
+This repository includes [`tools/pf11-root`](tools/pf11-root/), a standalone host Rust CLI that automates the entire bring-up in two separate, idempotent stages — **rooting** (UART → Wi-Fi/SSH → full flash backup → `mtd3` boot hook) and **software installation** (SSH-only `mtd4` repacking for `libre-nibbles` and optional `sepcamera`). Keeping rooting separate ensures newer stock firmware revisions never block gaining root and taking verified flash backups.
+
+### Gear & Host Prerequisites
+
+- **3.3V USB-UART adapter** (FT232, CP2102, or CH340 — **must be 3.3V TTL, never 5V**) + 3 female/micro-grabber jumper wires
+- **Docker** (Docker Desktop / OrbStack / `dockerd`) running on the host to build static ARMv7 `dropbear` and repack SquashFS partitions
+- An **SSH key** available in `ssh-agent` or `~/.ssh/`
+- Optional: **`ffprobe`** (from `ffmpeg`) to verify live RTSP video/audio codecs during `install` / `verify`
+
+### 1. Disassemble & Wire the 3.3V UART
+
+1. **Unplug USB power and remove any backup batteries** from the battery compartment on the bottom of the feeder. Batteries keep the board powered and prevent a clean power-cycle during U-Boot interception.
+2. **Unscrew the bottom panel** to expose the unshielded mainboard (`JX_PFV03`).
+3. **Locate the 3-pin UART header** near the `100 µF` capacitor (pads arranged left-to-right as **`3` (round)**, **`2` (round)**, **`1` (square)**) and connect your 3.3V USB-UART adapter (**crossed `TX ↔ RX`**, leaving adapter **`VCC` disconnected**):
+
+![Oneisall PF11 3.3V UART Wiring Diagram](docs/uart-wiring-diagram.jpg)
+
+| Mainboard Pad (`JX_PFV03`) | Pad Shape | Signal | Connect To (3.3V USB-UART Adapter) |
+| :--- | :--- | :--- | :--- |
+| **Pin 1** | Square | Board `TX` | Adapter **`RX`** |
+| **Pin 2** | Round (middle) | Board `RX` | Adapter **`TX`** |
+| **Pin 3** | Round | `GND` | Adapter **`GND`** |
+| *(none)* | — | `VCC (3.3V)` | **DO NOT CONNECT** |
+
+> [!CAUTION]
+> Verify your USB-UART adapter is set to **3.3V TTL** (never 5V) and leave the adapter's `VCC` pin disconnected — the feeder is powered solely via its own USB power cable. Close any `screen` / `picocom` sessions before running `pf11-root`.
+
+### 2. Build `pf11-root` and Root the Feeder
+
+Build the standalone host tool (does not affect the embedded ARMv7 binary):
+
+```sh
+cargo build --release --manifest-path tools/pf11-root/Cargo.toml
+```
+
+Run the `root` workflow with the feeder **unplugged** from USB power (it will prompt you to plug power in once it opens the serial port):
+
+```sh
+./tools/pf11-root/target/release/pf11-root root \
+  --unit kitchen \
+  --wifi-ssid YOUR_WIFI_SSID
+```
+
+What `pf11-root root` does:
+
+1. **Preflight**: Checks `ssh`, `docker`, SSH keys, cached static ARMv7 `dropbear`, and serial port readiness.
+2. **Serial Init**: Streams live `115200 8N1` UART output directly to your terminal (and `~/pf11_backups/<unit>/serial.log`), intercepts U-Boot's 1 s autoboot window on power-on, transiently boots `init=/bin/sh` (never calls `saveenv`), mounts virtual/flash filesystems, validates the exact 16 MiB 6-partition `/proc/mtd` layout, and sets `/ext/TotalDebug`.
+3. **Wi-Fi & SSH**: Loads the `AIC8800` Wi-Fi driver, prints the unit's `wlan0` MAC and pauses so you can block WAN/internet access in your router/firewall before associating, prompts for the Wi-Fi PSK (hidden; never logged or saved), uploads key-only Dropbear (`22` & `2222`), and verifies root SSH login.
+4. **Backup**: Dumps and MD5/SHA-256-verifies all 6 stock partitions (`mtd0`–`mtd5`) into `~/pf11_backups/<unit>/` with `SHA256SUMS` and `MANIFEST.json`. Existing stock backups are never overwritten unless `--force-backup` is passed.
+5. **Configure & Flash `mtd3`**: Enables `rtsp_enable=1` + NPU pet detection, detaches `sepcamera` from `/dev/ttyS2`, installs `/ext/etc/boot.sh` & `/ext/etc/wifi_watchdog.sh`, patches `/etc/init.d/rcS` in `mtd3` (`ROOTFS`) inside Docker, flashes with `flashcp -v`, and verifies full `dd` readback MD5 (`BOOT`, `ENV`, and `KERNEL` are never modified).
+6. **Root Verification**: Cold-reboots into real `init` and verifies SSH root login, Wi-Fi RSSI, zero vendor cloud daemons, boot hook integrity, and ports `22`/`2222` — plus logs the detected stock `sepcamera` firmware version.
+
+Once `pf11-root root` succeeds, you can disconnect the UART adapter; all subsequent steps run over SSH (`:2222`) using OpenSSH `ControlMaster` multiplexing.
+
+### 3. Install `libre-nibbles` Over SSH
+
+Prepare your `config.toml` from [`deploy/libre-nibbles.toml.example`](deploy/libre-nibbles.toml.example) and run `pf11-root install`:
+
+```sh
+./tools/pf11-root/target/release/pf11-root install \
+  --unit kitchen \
+  --libre-nibbles-bin target/armv7-unknown-linux-musleabihf/release/libre-nibbles \
+  --config-toml ./config.toml
+```
+
+This uploads `config.toml`, repacks the unit's own stock `mtd4_CUSFM.bin` (preserving its matching kernel modules while stripping `tuyaapp`, `networksapp`, `p2papp`, and `guide`), flashes `mtd4` via `deploy/flash-mtd4.sh`, waits for the automatic reboot, and verifies SSH, Wi-Fi, RTSP (`ffprobe`), `FLASHCP_RC=0`, and `HTTP 200 /health`.
+
+> [!NOTE]
+> **Stock Firmware `FmVer >= 2.0.35` RTSP note**: Units shipping with stock `FmVer=2.0.35` removed the call to `init_rtsp_task` inside `/fm/usr/bin/sepcamera`, so port `554` will refuse connections even with `rtsp_enable=1`. `pf11-root root` detects and reports this cleanly without failing; if your unit reports `FmVer >= 2.0.35`, pass `--sepcamera-bin /path/to/sepcamera-2.0.26` to `pf11-root install` (or `--sepcamera` to `deploy/pack-cusfm.sh`) to swap only `/usr/bin/sepcamera` while keeping the unit's own `/system/modules`.
+
+Re-running `pf11-root install` with unchanged binaries and config is fully **idempotent** — it skips flash writes and reboots when live `/fm` and `config.toml` already match. You can also run standalone health checks anytime:
+
+```sh
+./tools/pf11-root/target/release/pf11-root verify --unit kitchen
+./tools/pf11-root/target/release/pf11-root verify --unit kitchen --root-only
+```
+
+Once `pf11-root install` passes all checks, it is safe to reassemble the bottom panel and reinstall backup batteries if desired.
+
 ## Cross-Compiling
 
 Install Rust, `armv7-unknown-linux-musleabihf`, [Zig](https://ziglang.org/), and [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild):
