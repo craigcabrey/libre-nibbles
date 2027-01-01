@@ -36,6 +36,10 @@ pub fn build_router(
             get(api::get_schedule).put(api::put_schedule),
         )
         .route("/api/v1/settings", patch(api::patch_settings))
+        .route(
+            "/api/v1/camera/config",
+            get(api::get_camera_config).patch(api::patch_camera_config),
+        )
         .route("/api/v1/desiccant/reset", post(api::post_desiccant_reset))
         .route("/api/v1/history", get(api::get_history))
         .route("/api/v1/events", get(api::get_events))
@@ -1048,6 +1052,160 @@ mod tests {
             "missing payload in SSE frame: {text:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn camera_config_get_patch_validation_and_persistence() {
+        let dir =
+            std::env::temp_dir().join(format!("libre_nibbles_cam_api_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let cfg = Config::default();
+        let shared = SharedState::new(
+            Arc::new(cfg.clone()),
+            &PersistedState::from_config(&cfg),
+            LogRing::new(),
+        )
+        .with_config_path(cfg_path.clone());
+        let mcu = spawn_mock_mcu(shared.clone());
+        let (wifi, _) = spawn_mock_wifi();
+        let (update, tmp_root) = make_test_update_mgr(&shared, "camcfg");
+        let app = build_router(shared, mcu, wifi, update);
+
+        // GET /api/v1/camera/config returns defaults + stitched_codec=h265.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/camera/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["stitched_codec"], "h265");
+        assert_eq!(v["camera_config"]["stream_mode"], "stitched");
+        assert_eq!(v["camera_config"]["separate_codec"], "h264");
+        assert!(v["camera"]["left_url"].is_null());
+
+        // Reject out-of-range and reserved fields with 400.
+        for bad in [
+            r#"{"separate_bitrate_kbps":100}"#,
+            r#"{"separate_bitrate_kbps":5000}"#,
+            r#"{"separate_fps":4}"#,
+            r#"{"separate_fps":31}"#,
+            r#"{"separate_gop":2}"#,
+            r#"{"separate_gop":200}"#,
+            r#"{"separate_rtsp_port":0}"#,
+            r#"{"separate_rtsp_port":22}"#,
+            r#"{"separate_rtsp_port":80}"#,
+            r#"{"separate_rtsp_port":123}"#,
+            r#"{"separate_rtsp_port":554}"#,
+            r#"{"separate_rtsp_port":2222}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/v1/camera/config")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad}"
+            );
+        }
+
+        // Valid PATCH updates runtime state, persists config.toml, and exposes /left + /right.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/camera/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"stream_mode":"both","separate_codec":"h265","separate_rtsp_port":8555,"separate_bitrate_kbps":1536,"separate_fps":20,"separate_gop":40}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["camera_config"]["stream_mode"], "both");
+        assert_eq!(v["camera_config"]["separate_codec"], "h265");
+        assert_eq!(v["camera_config"]["separate_rtsp_port"], 8555);
+        assert!(v["camera"]["left_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(":8555/left"));
+        assert!(v["camera"]["right_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(":8555/right"));
+
+        // Verify persisted config.toml reloads identically.
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.camera.stream_mode, crate::config::StreamMode::Both);
+        assert_eq!(
+            reloaded.camera.separate_codec,
+            crate::config::VideoCodec::H265
+        );
+        assert_eq!(reloaded.camera.separate_rtsp_port, 8555);
+        assert_eq!(reloaded.camera.separate_bitrate_kbps, 1536);
+        assert_eq!(reloaded.camera.separate_fps, 20);
+        assert_eq!(reloaded.camera.separate_gop, 40);
+
+        // Verify GET /api/v1/status reflects extended camera fields.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let st: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(st["status"]["camera"]["stream_mode"], "both");
+        assert_eq!(st["status"]["camera"]["stitched_codec"], "h265");
+        assert_eq!(st["status"]["camera"]["separate_codec"], "h265");
+        assert_eq!(st["status"]["camera"]["separate_rtsp_port"], 8555);
+        assert_eq!(st["status"]["camera"]["separate_active"], false);
+
+        // Corrupt TOML on disk must fail closed with 500 without overwriting disk.
+        let corrupt = "http_port = [unclosed\n";
+        std::fs::write(&cfg_path, corrupt).unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/camera/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"separate_fps":25}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt);
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

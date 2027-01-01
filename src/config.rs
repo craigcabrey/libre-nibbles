@@ -1,8 +1,12 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_CONFIG_PATH: &str = "/ext/etc/libre-nibbles/config.toml";
 pub const DEFAULT_STATE_PATH: &str = "/ext/etc/libre-nibbles/state.json";
@@ -77,6 +81,62 @@ impl Default for WifiConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    #[default]
+    Stitched,
+    Separate,
+    Both,
+}
+
+impl StreamMode {
+    pub fn enables_separate(self) -> bool {
+        matches!(self, Self::Separate | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraConfig {
+    pub stream_mode: StreamMode,
+    pub separate_codec: VideoCodec,
+    pub separate_rtsp_port: u16,
+    pub separate_bitrate_kbps: u32,
+    pub separate_fps: u8,
+    pub separate_gop: u16,
+}
+
+impl Default for CameraConfig {
+    fn default() -> Self {
+        Self {
+            stream_mode: StreamMode::Stitched,
+            separate_codec: VideoCodec::H264,
+            separate_rtsp_port: 8554,
+            separate_bitrate_kbps: 1024,
+            separate_fps: 15,
+            separate_gop: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetectionConfig {
@@ -130,6 +190,7 @@ pub struct Config {
     pub mqtt: MqttConfig,
     pub wifi: WifiConfig,
     pub detection: DetectionConfig,
+    pub camera: CameraConfig,
 }
 
 impl Default for Config {
@@ -163,6 +224,7 @@ impl Default for Config {
             mqtt: MqttConfig::default(),
             wifi: WifiConfig::default(),
             detection: DetectionConfig::default(),
+            camera: CameraConfig::default(),
         }
     }
 }
@@ -176,10 +238,31 @@ impl Config {
             }
             Err(e) => return Err(format!("failed to read config {}: {e}", path.display())),
         };
-        let mut cfg: Self =
+        let mut val: toml::Value =
             toml::from_str(&raw).map_err(|e| format!("invalid TOML {}: {e}", path.display()))?;
+        let raw_camera = val.as_table_mut().and_then(|t| t.remove("camera"));
+        let mut cfg: Self = val
+            .try_into()
+            .map_err(|e| format!("invalid TOML {}: {e}", path.display()))?;
+        if let Some(cam_val) = raw_camera {
+            match cam_val.try_into::<CameraConfig>() {
+                Ok(cam) => cfg.camera = cam,
+                Err(e) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "invalid [camera] section in config; falling back to defaults"
+                    );
+                    cfg.camera = CameraConfig::default();
+                }
+            }
+        }
         cfg.clamp();
         Ok(cfg)
+    }
+
+    pub fn is_reserved_separate_rtsp_port(&self, port: u16) -> bool {
+        matches!(port, 0 | 22 | 123 | 2222) || port == self.rtsp_port || port == self.http_port
     }
 
     pub fn clamp(&mut self) {
@@ -211,6 +294,98 @@ impl Config {
                 self.wifi.ap_passphrase = None;
             }
         }
+        if self.is_reserved_separate_rtsp_port(self.camera.separate_rtsp_port) {
+            let fallback = if self.is_reserved_separate_rtsp_port(8554) {
+                8555
+            } else {
+                8554
+            };
+            warn!(
+                port = self.camera.separate_rtsp_port,
+                fallback,
+                "separate_rtsp_port is reserved or conflicts with another service port; resetting"
+            );
+            self.camera.separate_rtsp_port = fallback;
+        }
+        self.camera.separate_bitrate_kbps = self.camera.separate_bitrate_kbps.clamp(256, 4096);
+        self.camera.separate_fps = self.camera.separate_fps.clamp(5, 30);
+        self.camera.separate_gop = self.camera.separate_gop.clamp(5, 120);
+    }
+
+    /// Atomic write: write temp file (preserving existing mode or 0o600) ->
+    /// fsync -> rename -> fsync parent dir. Cleans up temp file on any error.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
+
+        let data =
+            toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
+
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600)
+        };
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{seq}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id(),
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let write_res = (|| -> Result<(), String> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))
+                    .map_err(|e| {
+                        format!("failed to set permissions on {}: {e}", tmp_path.display())
+                    })?;
+            }
+            file.write_all(data.as_bytes())
+                .map_err(|e| format!("failed to write temp file: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("failed to fsync temp file: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ));
+        }
+
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     pub fn state_path(&self) -> PathBuf {
@@ -387,6 +562,150 @@ mod tests {
         assert_eq!(cfg.detection.eating_area_threshold, 460_800);
         assert_eq!(cfg.detection.presence_dwell_secs, 5);
         assert_eq!(cfg.detection.eating_dwell_secs, 10);
+        assert_eq!(cfg.camera.stream_mode, StreamMode::Stitched);
+        assert_eq!(cfg.camera.separate_codec, VideoCodec::H264);
+        assert_eq!(cfg.camera.separate_rtsp_port, 8554);
+        assert_eq!(cfg.camera.separate_bitrate_kbps, 1024);
+        assert_eq!(cfg.camera.separate_fps, 15);
+        assert_eq!(cfg.camera.separate_gop, 30);
+    }
+
+    #[test]
+    fn camera_config_backwards_compat_and_clamp() {
+        // Legacy TOML without [camera] parses cleanly with defaults.
+        let legacy: Config = toml::from_str("http_port = 80\n").unwrap();
+        assert_eq!(legacy.camera, CameraConfig::default());
+
+        // Custom [camera] values parse and out-of-range values clamp.
+        let src = r#"
+[camera]
+stream_mode = "both"
+separate_codec = "h265"
+separate_rtsp_port = 0
+separate_bitrate_kbps = 99999
+separate_fps = 1
+separate_gop = 500
+"#;
+        let mut cfg: Config = toml::from_str(src).unwrap();
+        cfg.clamp();
+        assert_eq!(cfg.camera.stream_mode, StreamMode::Both);
+        assert_eq!(cfg.camera.separate_codec, VideoCodec::H265);
+        assert_eq!(cfg.camera.separate_rtsp_port, 8554);
+        assert_eq!(cfg.camera.separate_bitrate_kbps, 4096);
+        assert_eq!(cfg.camera.separate_fps, 5);
+        assert_eq!(cfg.camera.separate_gop, 120);
+    }
+
+    #[test]
+    fn config_save_atomic_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("libre_nibbles_save_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.camera.stream_mode = StreamMode::Separate;
+        cfg.camera.separate_codec = VideoCodec::H265;
+        cfg.camera.separate_bitrate_kbps = 2048;
+        cfg.save_atomic(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.camera, cfg.camera);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "new config.toml should default to 0600");
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            cfg.camera.separate_fps = 20;
+            cfg.save_atomic(&path).unwrap();
+            let preserved = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                preserved, 0o640,
+                "save_atomic must preserve existing file mode"
+            );
+        }
+
+        // No stray temp files left behind.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_camera_section_falls_back_to_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("libre_nibbles_bad_cam_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        for bad_cam in [
+            "http_port = 8080\n[camera]\nstream_mode = \"bogus\"\n",
+            "http_port = 8080\n[camera]\nseparate_rtsp_port = \"not_a_port\"\n",
+            "http_port = 8080\ncamera = \"not_a_table\"\n",
+        ] {
+            fs::write(&path, bad_cam).unwrap();
+            let loaded = Config::load(&path).expect("invalid [camera] must not fail load");
+            assert_eq!(loaded.http_port, 8080);
+            assert_eq!(loaded.camera, CameraConfig::default());
+        }
+
+        // Invalid TOML syntax outside [camera] still fails.
+        fs::write(&path, "http_port = [unclosed\n").unwrap();
+        assert!(Config::load(&path).is_err());
+
+        // Invalid type outside [camera] still fails.
+        fs::write(&path, "http_port = \"not_a_number\"\n").unwrap();
+        assert!(Config::load(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_separate_rtsp_ports_clamp_to_safe_default() {
+        for reserved in [0u16, 22, 123, 2222, 80, 554] {
+            let mut cfg = Config::default();
+            cfg.camera.separate_rtsp_port = reserved;
+            cfg.clamp();
+            assert_eq!(
+                cfg.camera.separate_rtsp_port, 8554,
+                "reserved port {reserved} should reset to 8554"
+            );
+        }
+
+        let mut cfg = Config {
+            http_port: 8554,
+            ..Default::default()
+        };
+        cfg.camera.separate_rtsp_port = 8554;
+        cfg.clamp();
+        assert_eq!(cfg.camera.separate_rtsp_port, 8555);
+    }
+
+    #[test]
+    fn save_atomic_cleans_up_temp_file_on_rename_error() {
+        let dir =
+            std::env::temp_dir().join(format!("libre_nibbles_save_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Make target path a non-empty directory so rename(file -> dir) fails.
+        let target = dir.join("config.toml");
+        fs::create_dir_all(target.join("nested")).unwrap();
+        let cfg = Config::default();
+        assert!(cfg.save_atomic(&target).is_err());
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

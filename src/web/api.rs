@@ -18,6 +18,8 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use tracing::{info, warn};
 
+use crate::camera::{CameraInfo, STITCHED_CODEC};
+use crate::config::{Config, StreamMode, VideoCodec};
 use crate::mcu::dp::{self as mcu_dp, DpWireType, MealSlot};
 use crate::mcu::{CommandHandle, FeedOutcome};
 use crate::mqtt::trigger_system_reboot;
@@ -285,6 +287,183 @@ pub async fn patch_settings(
     }
     ctx.shared.emit(StateEvent::StateUpdated);
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+pub async fn get_camera_config(State(ctx): State<AppContext>) -> impl IntoResponse {
+    let camera_config = ctx.shared.camera_cfg.read().await.clone();
+    let camera = ctx.shared.state.read().await.camera.clone();
+    Json(json!({
+        "camera_config": camera_config,
+        "stitched_codec": STITCHED_CODEC,
+        "camera": camera,
+        "live_reload": true,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PatchCameraConfigRequest {
+    pub stream_mode: Option<StreamMode>,
+    pub separate_codec: Option<VideoCodec>,
+    pub separate_rtsp_port: Option<u16>,
+    pub separate_bitrate_kbps: Option<u32>,
+    pub separate_fps: Option<u8>,
+    pub separate_gop: Option<u16>,
+}
+
+pub async fn patch_camera_config(
+    State(ctx): State<AppContext>,
+    Json(req): Json<PatchCameraConfigRequest>,
+) -> Response {
+    if let Some(port) = req.separate_rtsp_port {
+        if port == 0 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "separate_rtsp_port must be 1..=65535",
+            );
+        }
+        if ctx.shared.config.is_reserved_separate_rtsp_port(port) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "separate_rtsp_port {port} is reserved or conflicts with existing service port"
+                ),
+            );
+        }
+    }
+    if let Some(bitrate) = req.separate_bitrate_kbps {
+        if !(256..=4096).contains(&bitrate) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "separate_bitrate_kbps must be 256..=4096",
+            );
+        }
+    }
+    if let Some(fps) = req.separate_fps {
+        if !(5..=30).contains(&fps) {
+            return json_error(StatusCode::BAD_REQUEST, "separate_fps must be 5..=30");
+        }
+    }
+    if let Some(gop) = req.separate_gop {
+        if !(5..=120).contains(&gop) {
+            return json_error(StatusCode::BAD_REQUEST, "separate_gop must be 5..=120");
+        }
+    }
+
+    let _write_guard = ctx.shared.config_write_lock.lock().await;
+
+    // Load current disk config (fail closed on any error other than NotFound).
+    let load_path = ctx.shared.config_path.clone();
+    let fallback_cfg = (*ctx.shared.config).clone();
+    let mut disk_cfg =
+        match tokio::task::spawn_blocking(move || match std::fs::metadata(&load_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fallback_cfg),
+            _ => Config::load(&load_path),
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load config.toml: {e}"),
+                );
+            }
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("config load task failed: {e}"),
+                );
+            }
+        };
+
+    let mut new_cam_cfg = ctx.shared.camera_cfg.read().await.clone();
+    if let Some(mode) = req.stream_mode {
+        new_cam_cfg.stream_mode = mode;
+    }
+    if let Some(codec) = req.separate_codec {
+        new_cam_cfg.separate_codec = codec;
+    }
+    if let Some(port) = req.separate_rtsp_port {
+        if disk_cfg.is_reserved_separate_rtsp_port(port) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "separate_rtsp_port {port} is reserved or conflicts with existing service port"
+                ),
+            );
+        }
+        new_cam_cfg.separate_rtsp_port = port;
+    }
+    if let Some(bitrate) = req.separate_bitrate_kbps {
+        new_cam_cfg.separate_bitrate_kbps = bitrate;
+    }
+    if let Some(fps) = req.separate_fps {
+        new_cam_cfg.separate_fps = fps;
+    }
+    if let Some(gop) = req.separate_gop {
+        new_cam_cfg.separate_gop = gop;
+    }
+
+    // Persist full Config atomically off the async runtime thread.
+    disk_cfg.camera = new_cam_cfg.clone();
+    disk_cfg.clamp();
+    let new_cam_cfg = disk_cfg.camera.clone();
+    let save_path = ctx.shared.config_path.clone();
+    match tokio::task::spawn_blocking(move || disk_cfg.save_atomic(&save_path)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist config.toml: {e}"),
+            );
+        }
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("config save task failed: {e}"),
+            );
+        }
+    }
+
+    *ctx.shared.camera_cfg.write().await = new_cam_cfg.clone();
+    let _ = ctx.shared.camera_reload.send(new_cam_cfg.clone());
+
+    let camera = {
+        let mut st = ctx.shared.state.write().await;
+        let sep_active = ctx.shared.separate_active();
+        let cam = CameraInfo::build(
+            st.sysinfo.ip_address.as_deref(),
+            ctx.shared.config.rtsp_port,
+            st.camera.rtsp_online,
+            &new_cam_cfg,
+            sep_active,
+        );
+        st.camera = cam.clone();
+        cam
+    };
+    ctx.shared.emit(StateEvent::StateUpdated);
+
+    info!(
+        mode = ?new_cam_cfg.stream_mode,
+        codec = new_cam_cfg.separate_codec.as_str(),
+        port = new_cam_cfg.separate_rtsp_port,
+        bitrate_kbps = new_cam_cfg.separate_bitrate_kbps,
+        fps = new_cam_cfg.separate_fps,
+        gop = new_cam_cfg.separate_gop,
+        "camera streaming config updated"
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "camera_config": new_cam_cfg,
+            "stitched_codec": STITCHED_CODEC,
+            "camera": camera,
+            "live_reload": true,
+        })),
+    )
+        .into_response()
 }
 
 pub async fn post_desiccant_reset(State(ctx): State<AppContext>) -> Response {

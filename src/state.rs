@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 
 use crate::camera::CameraInfo;
-use crate::config::{Config, PersistedState};
+use crate::config::{CameraConfig, Config, PersistedState, DEFAULT_CONFIG_PATH};
 use crate::mcu::dp::MealSlot;
 use crate::ntp::{self, PosixTz};
 use crate::sysinfo::{self, SysInfo};
@@ -282,7 +284,13 @@ impl FeederState {
         let info = sysinfo::collect(cfg.rtsp_port);
         let device_id = sysinfo::device_id_from_mac(&info.mac_address);
         let ap_ssid = crate::wifi::derive_ap_ssid(&cfg.wifi.ap_ssid_prefix, &info.mac_address);
-        let camera = CameraInfo::build(info.ip_address.as_deref(), cfg.rtsp_port, info.rtsp_online);
+        let camera = CameraInfo::build(
+            info.ip_address.as_deref(),
+            cfg.rtsp_port,
+            info.rtsp_online,
+            &cfg.camera,
+            false,
+        );
         let now_u = ntp::now_unix_secs();
         let local = ntp::now_local(tz);
         let today_key = local.date_key();
@@ -406,9 +414,21 @@ impl FeederState {
         });
     }
 
-    pub fn refresh_sysinfo(&mut self, rtsp_port: u16, tz: &PosixTz) {
+    pub fn refresh_sysinfo(
+        &mut self,
+        rtsp_port: u16,
+        tz: &PosixTz,
+        camera_cfg: &CameraConfig,
+        separate_active: bool,
+    ) {
         let info = sysinfo::collect(rtsp_port);
-        self.camera = CameraInfo::build(info.ip_address.as_deref(), rtsp_port, info.rtsp_online);
+        self.camera = CameraInfo::build(
+            info.ip_address.as_deref(),
+            rtsp_port,
+            info.rtsp_online,
+            camera_cfg,
+            separate_active,
+        );
         self.sysinfo = info;
         self.binary_source = sysinfo::read_binary_source();
         self.sd_fallback_active = sysinfo::read_sd_fallback_active();
@@ -460,6 +480,13 @@ pub struct SharedState {
     pub logs: LogRing,
     pub tz: Arc<PosixTz>,
     pub config: Arc<Config>,
+    pub config_path: PathBuf,
+    pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub camera_cfg: Arc<RwLock<CameraConfig>>,
+    pub camera_reload: watch::Sender<CameraConfig>,
+    pub rtsp_shutdown: watch::Sender<bool>,
+    pub separate_active_encoders: Arc<AtomicUsize>,
+    pub separate_encoder_alive: Arc<AtomicBool>,
 }
 
 impl SharedState {
@@ -467,13 +494,32 @@ impl SharedState {
         let tz = Arc::new(PosixTz::parse(&config.posix_tz).unwrap_or_else(|_| PosixTz::default()));
         let initial = FeederState::from_config_and_persisted(&config, persisted, &tz);
         let (events, _) = broadcast::channel(64);
+        let (camera_reload, _) = watch::channel(config.camera.clone());
+        let (rtsp_shutdown, _) = watch::channel(false);
+        let camera_cfg = Arc::new(RwLock::new(config.camera.clone()));
         Self {
             state: Arc::new(RwLock::new(initial)),
             events,
             logs,
             tz,
             config,
+            config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            camera_cfg,
+            camera_reload,
+            rtsp_shutdown,
+            separate_active_encoders: Arc::new(AtomicUsize::new(0)),
+            separate_encoder_alive: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = path;
+        self
+    }
+
+    pub fn separate_active(&self) -> bool {
+        self.separate_active_encoders.load(Ordering::Acquire) > 0
     }
 
     pub fn emit(&self, ev: StateEvent) {

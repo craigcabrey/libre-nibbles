@@ -129,10 +129,16 @@ a.btn.disabled{opacity:.5;pointer-events:none}
       </div>
       <div class="card">
         <h2>Camera RTSP</h2>
-        <div class="muted">Main stream</div>
+        <div class="muted">Main stream (stitched, H.265)</div>
         <div class="urlbox"><input id="rtspMain" readonly><button class="btn secondary" onclick="copyEl('rtspMain')">Copy</button></div>
-        <div class="muted">Sub stream</div>
+        <div class="muted">Sub stream (stitched, H.265)</div>
         <div class="urlbox"><input id="rtspSub" readonly><button class="btn secondary" onclick="copyEl('rtspSub')">Copy</button></div>
+        <div id="rtspSepOv" style="display:none">
+          <div class="muted">Left bowl (<span id="rtspSepCodecLbl">H.264</span>)</div>
+          <div class="urlbox"><input id="rtspLeft" readonly><button class="btn secondary" onclick="copyEl('rtspLeft')">Copy</button></div>
+          <div class="muted">Right bowl</div>
+          <div class="urlbox"><input id="rtspRight" readonly><button class="btn secondary" onclick="copyEl('rtspRight')">Copy</button></div>
+        </div>
       </div>
     </div>
   </section>
@@ -220,6 +226,33 @@ a.btn.disabled{opacity:.5;pointer-events:none}
         <button class="btn secondary" id="btnResetDesiccant">Reset Desiccant</button>
         <button class="btn secondary" id="btnEnterAp">Enter Rescue AP Mode</button>
         <button class="btn danger" id="btnReboot">Reboot Device</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="border-bottom:0;padding-top:0">
+        <h2 style="margin:0">Camera Streaming</h2>
+        <span class="badge" id="camSepBadge">Separate off</span>
+      </div>
+      <div class="muted" style="margin-bottom:8px">Stitched streams (av0_0 / av0_1) are H.265 only (stock sepcamera encoder). Separate streams use HW-accelerated SCL→VENC and reload live.</div>
+      <div class="row"><label>Stream mode</label><select id="camMode"><option value="stitched">Stitched (Native, H.265 only)</option><option value="separate">Separate (Left + Right, HW-accelerated)</option><option value="both">Both</option></select></div>
+      <div class="row"><label>Separate codec</label><select id="camCodec"><option value="h264">H.264 (Best compatibility)</option><option value="h265">H.265 (Lower bandwidth)</option></select></div>
+      <div class="row"><label>Bitrate (kbps)</label><input type="number" id="camBitrate" min="256" max="4096" value="1024"></div>
+      <div class="row"><label>FPS</label><input type="number" id="camFps" min="5" max="30" value="15"></div>
+      <div class="row"><label>GOP</label><input type="number" id="camGop" min="5" max="120" value="30"></div>
+      <div class="row"><label>RTSP port</label><input type="number" id="camPort" min="1" max="65535" value="8554"></div>
+      <div id="camCfgErr" class="muted" style="color:var(--danger,#ef4444);display:none;margin-bottom:6px"></div>
+      <div class="controls"><button class="btn" id="btnSaveCam" type="button">Save Camera Settings</button></div>
+      <div style="margin-top:8px">
+        <div class="muted">av0_0 (H.265)</div>
+        <div class="urlbox"><input id="camUrlMain" readonly><button class="btn secondary" type="button" onclick="copyEl('camUrlMain')">Copy</button></div>
+        <div class="muted">av0_1 (H.265)</div>
+        <div class="urlbox"><input id="camUrlSub" readonly><button class="btn secondary" type="button" onclick="copyEl('camUrlSub')">Copy</button></div>
+        <div id="camSepUrls" style="display:none">
+          <div class="muted">/left</div>
+          <div class="urlbox"><input id="camUrlLeft" readonly><button class="btn secondary" type="button" onclick="copyEl('camUrlLeft')">Copy</button></div>
+          <div class="muted">/right</div>
+          <div class="urlbox"><input id="camUrlRight" readonly><button class="btn secondary" type="button" onclick="copyEl('camUrlRight')">Copy</button></div>
+        </div>
       </div>
     </div>
     <div class="card">
@@ -406,7 +439,7 @@ function switchTab(name){
   const el=$('tab-'+name);if(el)el.classList.add('active');
   if(name==='history'){loadHistory();loadLogs();}
   if(name==='schedule')loadSchedule();
-  if(name==='settings'){loadDps();loadUpdateStatus();}
+  if(name==='settings'){loadDps();loadUpdateStatus();loadCamCfg();}
   if(name==='wifi')renderWifiFromLast();
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
@@ -470,8 +503,20 @@ function renderStatus(data){
   setBadge($('binSource'),bs==='sd'?'SD card':(bs==='flash'?'Built-in':bs),(bs==='sd'||bs==='flash')?'ok':'');
   $('diagBinSource').textContent=`${bs} (SD fallback active: ${s.sd_fallback_active?'yes':'no'})`;
   $('sdFallbackBanner').style.display=s.sd_fallback_active?'block':'none';
-  $('rtspMain').value=s.camera?.main_url||'';
-  $('rtspSub').value=s.camera?.sub_url||'';
+  const cam=s.camera||{};
+  $('rtspMain').value=cam.main_url||'';
+  $('rtspSub').value=cam.sub_url||'';
+  $('camUrlMain').value=cam.main_url||'';
+  $('camUrlSub').value=cam.sub_url||'';
+  const hasSep=!!(cam.left_url&&cam.right_url);
+  $('rtspSepOv').style.display=hasSep?'block':'none';
+  $('camSepUrls').style.display=hasSep?'block':'none';
+  if(hasSep){
+    $('rtspSepCodecLbl').textContent=(cam.separate_codec||'h264').toUpperCase();
+    $('rtspLeft').value=cam.left_url;$('rtspRight').value=cam.right_url;
+    $('camUrlLeft').value=cam.left_url;$('camUrlRight').value=cam.right_url;
+  }
+  setBadge($('camSepBadge'),cam.separate_active?'Streaming':(hasSep?'Standby':'Separate off'),cam.separate_active?'ok':(hasSep?'warn':''));
   maxPortions=s.max_portions||12;
   defaultPortions=s.default_portions||1;
   $('feedPortions').max=maxPortions;
@@ -630,6 +675,53 @@ async function loadDps(){
     });
   }catch(e){}
 }
+async function loadCamCfg(){
+  const errEl=$('camCfgErr'),btn=$('btnSaveCam');
+  try{
+    const d=await api('/api/v1/camera/config');
+    const c=d.camera_config||{};
+    if(document.activeElement!==$('camMode'))$('camMode').value=c.stream_mode||'stitched';
+    if(document.activeElement!==$('camCodec'))$('camCodec').value=c.separate_codec||'h264';
+    if(document.activeElement!==$('camBitrate'))$('camBitrate').value=c.separate_bitrate_kbps??1024;
+    if(document.activeElement!==$('camFps'))$('camFps').value=c.separate_fps??15;
+    if(document.activeElement!==$('camGop'))$('camGop').value=c.separate_gop??30;
+    if(document.activeElement!==$('camPort'))$('camPort').value=c.separate_rtsp_port??8554;
+    errEl.style.display='none';errEl.textContent='';
+    btn.disabled=false;
+  }catch(e){
+    errEl.textContent='Failed to load camera config: '+(e&&e.message?e.message:String(e));
+    errEl.style.display='block';
+    btn.disabled=true;
+  }
+}
+$('btnSaveCam').onclick=async()=>{
+  const parseIntField=(id,label,min,max)=>{
+    const raw=$(id).value.trim();
+    const n=Number(raw);
+    if(raw===''||!Number.isInteger(n)||n<min||n>max){
+      throw new Error(`${label} must be an integer ${min}..=${max}`);
+    }
+    return n;
+  };
+  const btn=$('btnSaveCam');
+  btn.disabled=true;
+  try{
+    const payload={
+      stream_mode:$('camMode').value,
+      separate_codec:$('camCodec').value,
+      separate_bitrate_kbps:parseIntField('camBitrate','Bitrate',256,4096),
+      separate_fps:parseIntField('camFps','FPS',5,30),
+      separate_gop:parseIntField('camGop','GOP',5,120),
+      separate_rtsp_port:parseIntField('camPort','RTSP port',1,65535)
+    };
+    await api('/api/v1/camera/config',{method:'PATCH',body:JSON.stringify(payload)});
+    toast('Camera settings saved (live reload)');loadStatus();loadCamCfg();
+  }catch(e){
+    toast('Camera save failed: '+(e&&e.message?e.message:String(e)));
+  }finally{
+    if(!errEl.textContent)btn.disabled=false;
+  }
+};
 $('btnSaveSettings').onclick=async()=>{
   try{
     await api('/api/v1/settings',{method:'PATCH',body:JSON.stringify({

@@ -61,3 +61,16 @@ pet_timeout_secs = 10
 eating_area_threshold = 460800
 presence_dwell_secs = 5
 eating_dwell_secs = 10
+
+[camera]
+# Stream mode: "stitched" (native sepcamera av0_0/av0_1, H.265 only),
+# "separate" (hardware-accelerated SCL->VENC /left and /right), or "both".
+# Note: sepcamera's video_channel_cfg.ini codec_type=0 only changes SDP header;
+# stitched av0_0/av0_1 streams always emit HEVC (H.265) NAL units.
+stream_mode = "stitched"
+# Codec for separate /left and /right streams: "h264" or "h265".
+separate_codec = "h264"
+separate_rtsp_port = 8554
+separate_bitrate_kbps = 1024  # 256..=4096
+separate_fps = 15             # 5..=30
+separate_gop = 30             # 5..=120

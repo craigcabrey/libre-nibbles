@@ -282,7 +282,8 @@ async fn async_main(cli: CliArgs) {
     );
 
     let persisted = PersistedState::load(&cfg.state_path(), &cfg);
-    let shared = SharedState::new(cfg.clone(), &persisted, logs);
+    let shared =
+        SharedState::new(cfg.clone(), &persisted, logs).with_config_path(cli.config_path.clone());
 
     if ntp::now_unix_secs() >= MIN_VALID_UNIX_2026 {
         touch_time_sync_flag();
@@ -309,10 +310,17 @@ async fn async_main(cli: CliArgs) {
                     let sync_instant = tokio::time::Instant::now();
                     last_sync = Some((ts, sync_instant));
                     re_sync_needed = false;
+                    let cam_cfg = ntp_shared.camera_cfg.read().await.clone();
+                    let sep_active = ntp_shared.separate_active();
                     {
                         let mut st = ntp_shared.state.write().await;
                         st.ntp_last_sync_unix = Some(ts);
-                        st.refresh_sysinfo(ntp_shared.config.rtsp_port, &ntp_shared.tz);
+                        st.refresh_sysinfo(
+                            ntp_shared.config.rtsp_port,
+                            &ntp_shared.tz,
+                            &cam_cfg,
+                            sep_active,
+                        );
                     }
                     ntp_shared.emit(StateEvent::StateUpdated);
                     if let Err(e) = ntp_mcu.sync_time_now().await {
@@ -384,11 +392,14 @@ async fn async_main(cli: CliArgs) {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
-            sys_shared
-                .state
-                .write()
-                .await
-                .refresh_sysinfo(sys_shared.config.rtsp_port, &sys_shared.tz);
+            let cam_cfg = sys_shared.camera_cfg.read().await.clone();
+            let sep_active = sys_shared.separate_active();
+            sys_shared.state.write().await.refresh_sysinfo(
+                sys_shared.config.rtsp_port,
+                &sys_shared.tz,
+                &cam_cfg,
+                sep_active,
+            );
             sys_shared.emit(StateEvent::StateUpdated);
         }
     });
@@ -422,6 +433,8 @@ async fn async_main(cli: CliArgs) {
         tokio::spawn(camera::alarm::run_alarm_listener(shared.clone()));
     }
 
+    let rtsp_handle = tokio::spawn(camera::rtsp::run_rtsp_supervisor(shared.clone()));
+
     let update_mgr = crate::update::UpdateManager::new(
         crate::update::UpdatePaths::default_device(),
         shared.clone(),
@@ -437,6 +450,8 @@ async fn async_main(cli: CliArgs) {
 
     wait_for_shutdown().await;
     info!("shutdown signal received; cleaning up and exiting");
+    let _ = shared.rtsp_shutdown.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), rtsp_handle).await;
     wifi::cleanup_ap_mode_sync();
 }
 
