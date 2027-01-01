@@ -24,7 +24,7 @@ In addition to `sepcamera`'s stitched H.265 stream (`:554/av0_0`, `:554/av0_1`),
 
 - Configure under `[camera]` in `config.toml` (or via `GET`/`PATCH /api/v1/camera/config`): `stream_mode` (`"stitched"` default, `"separate"`, or `"both"`), `separate_codec` (`"h264"` default or `"h265"`), `separate_rtsp_port` (`8554`), `separate_bitrate_kbps`, `separate_fps`, and `separate_gop`.
 - **Mode-aware `rtsp_online` health probe**: `stitched` probes `:554`, `separate` probes `:8554`, and `both` passes if either port is reachable (with per-stream `stitched_online` / `separate_online` fields in `CameraInfo`).
-- **`sepcamera` dependency**: `sepcamera` must remain running to own `VIF -> ISP -> SCL`. Stitched `:554` streams (`"stitched"` / `"both"`) require a `sepcamera` binary with `init_rtsp_task` (stock `FmVer >= 2.0.35` removed it; pass `--sepcamera-bin`). Separate `:8554` streams do not use `sepcamera`'s RTSP task, though `rtsp_enable=0` / `separate` mode has not yet been verified on `FmVer >= 2.0.35` hardware.
+- **`sepcamera` dependency**: `sepcamera` must remain running to own `VIF -> ISP -> SCL`. Stitched `:554` streams (`"stitched"` / `"both"`) require a `sepcamera` binary with `init_rtsp_task` (stock `FmVer >= 2.0.35` removed it; pass `--sepcamera-bin`). Separate `:8554` streams do not use `sepcamera`'s RTSP task — verified live with `rtsp_enable=0` (port `554` closed, `/left` and `/right` streaming `1280×720` H.264, `/health` returning `200`). Testing directly on a stock `FmVer >= 2.0.35` binary is still pending.
 
 See [`docs/dual-rtsp-architecture.md`](docs/dual-rtsp-architecture.md) for the hardware pipeline, `MI_SYS`/`MI_VENC` ABI invariants and gotchas, and a Homebridge `Camera-ffmpeg` passthrough snippet.
 
