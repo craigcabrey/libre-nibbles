@@ -7,14 +7,25 @@ Lightweight, local-only Rust daemon for rooted **Oneisall PF11 / H1-C** dual-cam
 ```mermaid
 flowchart LR
     MCU["Companion MCU\n(UART /dev/ttyS2 @ 115200)"] <-->|"0x55 0xAA frames"| SUP["McuSupervisor\n(cooldown, state, DP codec)"]
-    IPC["sepcamera\n(RTSP :554, optional IPC)"] -.->|"TCP liveness probe"| SUP
+    IPC["sepcamera\n(VIF→ISP→SCL, RTSP :554)"] -.->|"TCP liveness probe"| SUP
+    IPC -.->|"SCL(0,0/1,0) → VENC(0,2/3,0)"| RTSP["Dual RTSP Server\n(:8554 /left, /right)"]
     SUP <--> STATE["SharedState\n(atomic JSON persistence)"]
+    RTSP <--> STATE
     STATE <--> WEB["Axum HTTP + SSE\n(embedded gzip UI)"]
     STATE <--> MQTT["rumqttc\n(HA MQTT Discovery)"]
     STATE <--> WIFI["WifiManager\n(STA / Rescue AP + DNS)"]
     NTP["Pure-Rust SNTP\n+ POSIX TZ/DST"] --> STATE
     NTP --> SUP
 ```
+
+## Dual-Stream Hardware-Accelerated RTSP
+
+In addition to `sepcamera`'s stitched H.265 stream (`:554/av0_0`, `:554/av0_1`), `libre-nibbles` can expose independent, video-only, on-demand bowl streams (`:8554/left`, `:8554/right`, `1280×720`) by cross-process binding `SCL(0,0/1,0)` to spare hardware `MI_VENC(0,2/3,0)` channels:
+
+- Configure under `[camera]` in `config.toml` (or via `GET`/`PATCH /api/v1/camera/config`): `stream_mode` (`"stitched"` default, `"separate"`, or `"both"`), `separate_codec` (`"h264"` default or `"h265"`), `separate_rtsp_port` (`8554`), `separate_bitrate_kbps`, `separate_fps`, and `separate_gop`.
+- **`sepcamera` dependency**: `sepcamera` must remain running to own `VIF -> ISP -> SCL`. Stitched `:554` streams (`"stitched"` / `"both"`) require a `sepcamera` binary with `init_rtsp_task` (stock `FmVer >= 2.0.35` removed it; pass `--sepcamera-bin`). Separate `:8554` streams do not use `sepcamera`'s RTSP task, though `separate` mode has not yet been verified on `FmVer >= 2.0.35`.
+
+See [`docs/dual-rtsp-architecture.md`](docs/dual-rtsp-architecture.md) for the hardware pipeline, `MI_SYS`/`MI_VENC` ABI invariants and gotchas, and a Homebridge `Camera-ffmpeg` passthrough snippet.
 
 ## Features & Footprint
 
