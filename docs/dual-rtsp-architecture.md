@@ -32,7 +32,17 @@ If `[camera]` contains invalid TOML types or enum values, `Config::load` logs a 
 
 Paths also accept a trailing `/` or `/trackID=0` (for example `/left/trackID=0`). Only **RFC 2326 §10.12 TCP interleaved** transport (`RTP/AVP/TCP;unicast;interleaved=...`) is supported; non-TCP `SETUP` requests return `461 Unsupported Transport`.
 
-`GET /api/v1/status` reports the active camera state via `CameraInfo` (`rtsp_online`, `rtsp_port`, `main_url`, `sub_url`, `stream_mode`, `stitched_codec`, `separate_codec`, `separate_rtsp_port`, `left_url`, `right_url`, `separate_active`). `stitched_codec` is always `"h265"`.
+`GET /api/v1/status` reports the active camera state via `CameraInfo` (`rtsp_online`, `stitched_online`, `separate_online`, `rtsp_port`, `main_url`, `sub_url`, `stream_mode`, `stitched_codec`, `separate_codec`, `separate_rtsp_port`, `left_url`, `right_url`, `separate_active`). `stitched_codec` is always `"h265"`.
+
+### Mode-Aware `rtsp_online` Health Probe
+
+`rtsp_online` (used by `GET /health`, `GET /api/v1/status`, update promotion gates, and Home Assistant `camera_rtsp_online`) adapts to `camera.stream_mode`:
+
+- **`"stitched"`** (default): probes only `rtsp_port` (`:554`). `stitched_online` is `Some(bool)`, `separate_online` is `None`.
+- **`"separate"`**: probes only `separate_rtsp_port` (`:8554`). `stitched_online` is `None`, `separate_online` is `Some(bool)`.
+- **`"both"`**: probes both ports and stays healthy if **either** is reachable (`stitched_online || separate_online`).
+
+`PATCH /api/v1/camera/config` re-probes immediately after reloading, and the RTSP supervisor refreshes the probe after binding or disabling `:8554`. Note that `pf11-root verify` still expects `:554` for stock stitched installs.
 
 ### On-Demand Encoder Lifecycle & Idle Teardown
 
@@ -91,7 +101,7 @@ flowchart LR
 
 - **`sepcamera` must be running**: `libre-nibbles` does **not** initialize the camera sensor. It relies on `sepcamera` to bring up and keep alive the `VIF -> ISP -> SCL` pipeline before binding `SCL(0, 0, 0)` and `SCL(0, 1, 0)`.
 - **Stitched streams (`:554/av0_0`, `:554/av0_1` — `stream_mode = "stitched"` and `"both"`) require RTSP-capable `sepcamera`**: Stock firmware `FmVer >= 2.0.35` removed the call to `init_rtsp_task` inside `/fm/usr/bin/sepcamera` (see [README](../README.md#3-install-libre-nibbles-over-ssh)), so port `554` refuses connections even when `rtsp_enable=1`. Units running `FmVer >= 2.0.35` must pass `--sepcamera-bin /path/to/sepcamera-2.0.26` (or equivalent) to `pf11-root install` (or `--sepcamera` to `deploy/pack-cusfm.sh`) to serve `:554` stitched streams.
-- **Separate streams (`:8554/left`, `:8554/right`) do not use `sepcamera`'s RTSP task**: Because `libre-nibbles` reads directly from `SCL` via `MI_SYS`/`MI_VENC` and serves RTSP itself, `:8554` only depends on `sepcamera`'s `VIF -> ISP -> SCL` pipeline rather than `init_rtsp_task`. **However, `separate` mode has not yet been verified on `FmVer >= 2.0.35`.**
+- **Separate streams (`:8554/left`, `:8554/right`) do not use `sepcamera`'s RTSP task**: Because `libre-nibbles` reads directly from `SCL` via `MI_SYS`/`MI_VENC` and serves RTSP itself, `:8554` only depends on `sepcamera`'s `VIF -> ISP -> SCL` pipeline rather than `init_rtsp_task`. In `separate` mode (and `both` when `:554` is absent), `rtsp_online` stays healthy as long as `:8554` is listening. **However, `rtsp_enable=0` / `separate` mode has not yet been verified on `FmVer >= 2.0.35` hardware.**
 
 ---
 

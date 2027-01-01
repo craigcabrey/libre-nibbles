@@ -428,13 +428,25 @@ pub async fn patch_camera_config(
     *ctx.shared.camera_cfg.write().await = new_cam_cfg.clone();
     let _ = ctx.shared.camera_reload.send(new_cam_cfg.clone());
 
+    let stitched_port = ctx.shared.config.rtsp_port;
+    let sep_port = new_cam_cfg.separate_rtsp_port;
+    let stream_mode = new_cam_cfg.stream_mode;
+    let probe = tokio::task::spawn_blocking(move || {
+        sysinfo::probe_rtsp_for_mode(stitched_port, sep_port, stream_mode)
+    })
+    .await
+    .unwrap_or_default();
+
     let camera = {
         let mut st = ctx.shared.state.write().await;
+        st.sysinfo.rtsp_online = probe.rtsp_online;
+        st.sysinfo.stitched_online = probe.stitched_online;
+        st.sysinfo.separate_online = probe.separate_online;
         let sep_active = ctx.shared.separate_active();
         let cam = CameraInfo::build(
             st.sysinfo.ip_address.as_deref(),
-            ctx.shared.config.rtsp_port,
-            st.camera.rtsp_online,
+            stitched_port,
+            probe,
             &new_cam_cfg,
             sep_active,
         );

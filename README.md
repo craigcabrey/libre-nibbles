@@ -23,7 +23,8 @@ flowchart LR
 In addition to `sepcamera`'s stitched H.265 stream (`:554/av0_0`, `:554/av0_1`), `libre-nibbles` can expose independent, video-only, on-demand bowl streams (`:8554/left`, `:8554/right`, `1280×720`) by cross-process binding `SCL(0,0/1,0)` to spare hardware `MI_VENC(0,2/3,0)` channels:
 
 - Configure under `[camera]` in `config.toml` (or via `GET`/`PATCH /api/v1/camera/config`): `stream_mode` (`"stitched"` default, `"separate"`, or `"both"`), `separate_codec` (`"h264"` default or `"h265"`), `separate_rtsp_port` (`8554`), `separate_bitrate_kbps`, `separate_fps`, and `separate_gop`.
-- **`sepcamera` dependency**: `sepcamera` must remain running to own `VIF -> ISP -> SCL`. Stitched `:554` streams (`"stitched"` / `"both"`) require a `sepcamera` binary with `init_rtsp_task` (stock `FmVer >= 2.0.35` removed it; pass `--sepcamera-bin`). Separate `:8554` streams do not use `sepcamera`'s RTSP task, though `separate` mode has not yet been verified on `FmVer >= 2.0.35`.
+- **Mode-aware `rtsp_online` health probe**: `stitched` probes `:554`, `separate` probes `:8554`, and `both` passes if either port is reachable (with per-stream `stitched_online` / `separate_online` fields in `CameraInfo`).
+- **`sepcamera` dependency**: `sepcamera` must remain running to own `VIF -> ISP -> SCL`. Stitched `:554` streams (`"stitched"` / `"both"`) require a `sepcamera` binary with `init_rtsp_task` (stock `FmVer >= 2.0.35` removed it; pass `--sepcamera-bin`). Separate `:8554` streams do not use `sepcamera`'s RTSP task, though `rtsp_enable=0` / `separate` mode has not yet been verified on `FmVer >= 2.0.35` hardware.
 
 See [`docs/dual-rtsp-architecture.md`](docs/dual-rtsp-architecture.md) for the hardware pipeline, `MI_SYS`/`MI_VENC` ABI invariants and gotchas, and a Homebridge `Camera-ffmpeg` passthrough snippet.
 

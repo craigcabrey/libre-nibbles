@@ -14,7 +14,7 @@ use crate::camera::CameraInfo;
 use crate::config::{CameraConfig, Config, PersistedState, DEFAULT_CONFIG_PATH};
 use crate::mcu::dp::MealSlot;
 use crate::ntp::{self, PosixTz};
-use crate::sysinfo::{self, SysInfo};
+use crate::sysinfo::{self, RtspProbe, SysInfo};
 
 pub const MAX_HISTORY_ENTRIES: usize = 200;
 pub const MAX_LOG_LINES: usize = 200;
@@ -281,13 +281,22 @@ impl FeederState {
         persisted: &PersistedState,
         tz: &PosixTz,
     ) -> Self {
-        let info = sysinfo::collect(cfg.rtsp_port);
+        let info = sysinfo::collect(
+            cfg.rtsp_port,
+            cfg.camera.separate_rtsp_port,
+            cfg.camera.stream_mode,
+        );
         let device_id = sysinfo::device_id_from_mac(&info.mac_address);
         let ap_ssid = crate::wifi::derive_ap_ssid(&cfg.wifi.ap_ssid_prefix, &info.mac_address);
+        let probe = RtspProbe {
+            rtsp_online: info.rtsp_online,
+            stitched_online: info.stitched_online,
+            separate_online: info.separate_online,
+        };
         let camera = CameraInfo::build(
             info.ip_address.as_deref(),
             cfg.rtsp_port,
-            info.rtsp_online,
+            probe,
             &cfg.camera,
             false,
         );
@@ -421,11 +430,20 @@ impl FeederState {
         camera_cfg: &CameraConfig,
         separate_active: bool,
     ) {
-        let info = sysinfo::collect(rtsp_port);
+        let info = sysinfo::collect(
+            rtsp_port,
+            camera_cfg.separate_rtsp_port,
+            camera_cfg.stream_mode,
+        );
+        let probe = RtspProbe {
+            rtsp_online: info.rtsp_online,
+            stitched_online: info.stitched_online,
+            separate_online: info.separate_online,
+        };
         self.camera = CameraInfo::build(
             info.ip_address.as_deref(),
             rtsp_port,
-            info.rtsp_online,
+            probe,
             camera_cfg,
             separate_active,
         );
@@ -520,6 +538,49 @@ impl SharedState {
 
     pub fn separate_active(&self) -> bool {
         self.separate_active_encoders.load(Ordering::Acquire) > 0
+    }
+
+    pub async fn refresh_rtsp_probe(&self) {
+        let cam_cfg = self.camera_cfg.read().await.clone();
+        let stitched_port = self.config.rtsp_port;
+        let sep_port = cam_cfg.separate_rtsp_port;
+        let mode = cam_cfg.stream_mode;
+        let probe = tokio::task::spawn_blocking(move || {
+            sysinfo::probe_rtsp_for_mode(stitched_port, sep_port, mode)
+        })
+        .await
+        .unwrap_or_default();
+        let sep_active = self.separate_active();
+        let changed = {
+            let mut st = self.state.write().await;
+            if st.camera.stream_mode == mode && st.camera.separate_rtsp_port == sep_port {
+                let prev = (
+                    st.camera.rtsp_online,
+                    st.camera.stitched_online,
+                    st.camera.separate_online,
+                );
+                st.sysinfo.rtsp_online = probe.rtsp_online;
+                st.sysinfo.stitched_online = probe.stitched_online;
+                st.sysinfo.separate_online = probe.separate_online;
+                st.camera = CameraInfo::build(
+                    st.sysinfo.ip_address.as_deref(),
+                    stitched_port,
+                    probe,
+                    &cam_cfg,
+                    sep_active,
+                );
+                prev != (
+                    probe.rtsp_online,
+                    probe.stitched_online,
+                    probe.separate_online,
+                )
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit(StateEvent::StateUpdated);
+        }
     }
 
     pub fn emit(&self, ev: StateEvent) {

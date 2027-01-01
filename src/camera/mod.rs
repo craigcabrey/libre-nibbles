@@ -5,12 +5,17 @@ pub mod venc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CameraConfig, StreamMode, VideoCodec};
+use crate::sysinfo::RtspProbe;
 
 pub const STITCHED_CODEC: &str = "h265";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraInfo {
     pub rtsp_online: bool,
+    #[serde(default)]
+    pub stitched_online: Option<bool>,
+    #[serde(default)]
+    pub separate_online: Option<bool>,
     pub rtsp_port: u16,
     pub main_url: String,
     pub sub_url: String,
@@ -27,7 +32,7 @@ impl CameraInfo {
     pub fn build(
         ip: Option<&str>,
         rtsp_port: u16,
-        rtsp_online: bool,
+        probe: RtspProbe,
         camera_cfg: &CameraConfig,
         separate_active: bool,
     ) -> Self {
@@ -42,7 +47,9 @@ impl CameraInfo {
             (None, None)
         };
         Self {
-            rtsp_online,
+            rtsp_online: probe.rtsp_online,
+            stitched_online: probe.stitched_online,
+            separate_online: probe.separate_online,
             rtsp_port,
             main_url: format!("rtsp://{host}:{rtsp_port}/av0_0"),
             sub_url: format!("rtsp://{host}:{rtsp_port}/av0_1"),
@@ -54,5 +61,31 @@ impl CameraInfo {
             right_url,
             separate_active,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_info_deserializes_without_optional_probe_fields() {
+        let raw = r#"{
+            "rtsp_online": true,
+            "rtsp_port": 554,
+            "main_url": "rtsp://127.0.0.1:554/av0_0",
+            "sub_url": "rtsp://127.0.0.1:554/av0_1",
+            "stream_mode": "stitched",
+            "stitched_codec": "h265",
+            "separate_codec": "h264",
+            "separate_rtsp_port": 8554,
+            "left_url": null,
+            "right_url": null,
+            "separate_active": false
+        }"#;
+        let info: CameraInfo = serde_json::from_str(raw).unwrap();
+        assert!(info.rtsp_online);
+        assert_eq!(info.stitched_online, None);
+        assert_eq!(info.separate_online, None);
     }
 }

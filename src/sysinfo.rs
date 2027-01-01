@@ -4,6 +4,15 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::StreamMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RtspProbe {
+    pub rtsp_online: bool,
+    pub stitched_online: Option<bool>,
+    pub separate_online: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SysInfo {
     pub uptime_secs: u64,
@@ -15,16 +24,20 @@ pub struct SysInfo {
     pub mac_address: String,
     pub ip_address: Option<String>,
     pub rtsp_online: bool,
+    #[serde(default)]
+    pub stitched_online: Option<bool>,
+    #[serde(default)]
+    pub separate_online: Option<bool>,
 }
 
-pub fn collect(rtsp_port: u16) -> SysInfo {
+pub fn collect(rtsp_port: u16, separate_rtsp_port: u16, stream_mode: StreamMode) -> SysInfo {
     let uptime_secs = read_uptime_secs();
     let (mem_total_kb, mem_free_kb, mem_available_kb) = read_meminfo();
     let rss_kb = read_self_rss_kb();
     let wifi_rssi_dbm = read_wifi_rssi();
     let mac_address = read_mac_address();
     let ip_address = detect_local_ip();
-    let rtsp_online = probe_rtsp_tcp(rtsp_port);
+    let probe = probe_rtsp_for_mode(rtsp_port, separate_rtsp_port, stream_mode);
 
     SysInfo {
         uptime_secs,
@@ -35,7 +48,9 @@ pub fn collect(rtsp_port: u16) -> SysInfo {
         wifi_rssi_dbm,
         mac_address,
         ip_address,
-        rtsp_online,
+        rtsp_online: probe.rtsp_online,
+        stitched_online: probe.stitched_online,
+        separate_online: probe.separate_online,
     }
 }
 
@@ -193,9 +208,45 @@ pub fn probe_rtsp_tcp(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+pub fn probe_rtsp_for_mode(
+    stitched_port: u16,
+    separate_port: u16,
+    stream_mode: StreamMode,
+) -> RtspProbe {
+    let stitched_online = if stream_mode.enables_stitched() {
+        Some(probe_rtsp_tcp(stitched_port))
+    } else {
+        None
+    };
+    let separate_online = if stream_mode.enables_separate() {
+        Some(probe_rtsp_tcp(separate_port))
+    } else {
+        None
+    };
+    let rtsp_online = match stream_mode {
+        StreamMode::Stitched => stitched_online.unwrap_or(false),
+        StreamMode::Separate => separate_online.unwrap_or(false),
+        StreamMode::Both => stitched_online.unwrap_or(false) || separate_online.unwrap_or(false),
+    };
+    RtspProbe {
+        rtsp_online,
+        stitched_online,
+        separate_online,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
+
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
 
     #[test]
     fn parses_proc_files() {
@@ -216,5 +267,85 @@ mod tests {
         assert_eq!(parse_binary_source("sd\n"), Some("sd".to_string()));
         assert_eq!(parse_binary_source("flash"), Some("flash".to_string()));
         assert_eq!(parse_binary_source("other"), None);
+    }
+
+    #[test]
+    fn probe_rtsp_for_mode_respects_stream_mode() {
+        let stitched_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stitched_up = stitched_listener.local_addr().unwrap().port();
+        let separate_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let separate_up = separate_listener.local_addr().unwrap().port();
+        let down_a = closed_port();
+        let down_b = closed_port();
+
+        // Stitched only probes stitched_port.
+        assert_eq!(
+            probe_rtsp_for_mode(stitched_up, down_b, StreamMode::Stitched),
+            RtspProbe {
+                rtsp_online: true,
+                stitched_online: Some(true),
+                separate_online: None,
+            }
+        );
+        assert_eq!(
+            probe_rtsp_for_mode(down_a, separate_up, StreamMode::Stitched),
+            RtspProbe {
+                rtsp_online: false,
+                stitched_online: Some(false),
+                separate_online: None,
+            }
+        );
+
+        // Separate only probes separate_port.
+        assert_eq!(
+            probe_rtsp_for_mode(down_a, separate_up, StreamMode::Separate),
+            RtspProbe {
+                rtsp_online: true,
+                stitched_online: None,
+                separate_online: Some(true),
+            }
+        );
+        assert_eq!(
+            probe_rtsp_for_mode(stitched_up, down_b, StreamMode::Separate),
+            RtspProbe {
+                rtsp_online: false,
+                stitched_online: None,
+                separate_online: Some(false),
+            }
+        );
+
+        // Both passes if either port is up.
+        assert_eq!(
+            probe_rtsp_for_mode(down_a, down_b, StreamMode::Both),
+            RtspProbe {
+                rtsp_online: false,
+                stitched_online: Some(false),
+                separate_online: Some(false),
+            }
+        );
+        assert_eq!(
+            probe_rtsp_for_mode(stitched_up, down_b, StreamMode::Both),
+            RtspProbe {
+                rtsp_online: true,
+                stitched_online: Some(true),
+                separate_online: Some(false),
+            }
+        );
+        assert_eq!(
+            probe_rtsp_for_mode(down_a, separate_up, StreamMode::Both),
+            RtspProbe {
+                rtsp_online: true,
+                stitched_online: Some(false),
+                separate_online: Some(true),
+            }
+        );
+        assert_eq!(
+            probe_rtsp_for_mode(stitched_up, separate_up, StreamMode::Both),
+            RtspProbe {
+                rtsp_online: true,
+                stitched_online: Some(true),
+                separate_online: Some(true),
+            }
+        );
     }
 }

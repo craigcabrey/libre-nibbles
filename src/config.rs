@@ -94,6 +94,10 @@ impl StreamMode {
     pub fn enables_separate(self) -> bool {
         matches!(self, Self::Separate | Self::Both)
     }
+
+    pub fn enables_stitched(self) -> bool {
+        matches!(self, Self::Stitched | Self::Both)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

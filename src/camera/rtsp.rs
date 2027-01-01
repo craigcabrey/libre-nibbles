@@ -667,6 +667,7 @@ pub async fn run_rtsp_supervisor(shared: SharedState) {
         let cfg = rx.borrow_and_update().clone();
         if !cfg.stream_mode.enables_separate() {
             debug!("separate RTSP server disabled (stream_mode = stitched)");
+            shared.refresh_rtsp_probe().await;
             tokio::select! {
                 res = rx.changed() => {
                     if res.is_err() {
@@ -712,6 +713,7 @@ pub async fn run_rtsp_supervisor(shared: SharedState) {
             bitrate_kbps = cfg.separate_bitrate_kbps,
             "separate RTSP server listening"
         );
+        shared.refresh_rtsp_probe().await;
 
         let shutting_down = Arc::new(AtomicBool::new(false));
         let rtsp = RtspState::new(
