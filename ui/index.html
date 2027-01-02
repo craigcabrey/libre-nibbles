@@ -288,7 +288,6 @@ a.btn.disabled{opacity:.5;pointer-events:none}
         <h3>Step 2 — Check for Update (Tier 1: Safe SD Update)</h3>
         <div class="controls" style="margin-top:4px">
           <button class="btn secondary" id="btnUpdCheck" type="button">Check for Update</button>
-          <button class="btn" id="btnUpdStageRel" type="button" disabled>Download &amp; Stage to SD</button>
           <button class="btn" id="btnUpdApply" type="button" disabled>Apply Update (Restart on SD)</button>
         </div>
         <div class="muted" id="updRelInfo" style="margin-top:6px"></div>
@@ -315,9 +314,6 @@ a.btn.disabled{opacity:.5;pointer-events:none}
           <div class="muted" style="margin:6px 0">Flashes the verified SD build into persistent built-in flash (mtd4) with automatic recovery arming.</div>
           <div id="updGates"></div>
           <div class="muted" id="updToolsInfo" style="margin:8px 0"></div>
-          <div class="controls" style="margin-top:4px">
-            <button class="btn secondary" id="btnUpdInstallTools" type="button" style="display:none">Install Tools from Release</button>
-          </div>
           <details style="margin-top:6px">
             <summary>Upload SquashFS Tool (unsquashfs / mksquashfs)</summary>
             <div class="controls" style="margin-top:6px">
@@ -745,7 +741,8 @@ $('btnSendDp').onclick=async()=>{
 };
 
 const GH_RELEASE_URL='https://api.github.com/repos/craigcabrey/libre-nibbles/releases/latest';
-let updStatus=null,updRelease=null;
+let updStatus=null;
+function copyTxt(s){navigator.clipboard?.writeText(s);toast('Copied SHA-256');}
 function fmtAge(ts){
   if(!ts)return 'none';
   const s=Math.max(0,Math.floor(Date.now()/1000-ts));
@@ -845,42 +842,32 @@ $('btnUpdBackup').onclick=async()=>{
   catch(e){toast('Backup failed: '+e.message);}
   finally{$('btnUpdBackup').disabled=false;}
 };
-function parseSums(txt){
-  const m={};
-  for(const line of String(txt||'').split('\n')){
-    const parts=line.trim().split(/\s+/);
-    if(parts.length>=2&&/^[0-9a-fA-F]{64}$/.test(parts[0]))m[parts[1].replace(/^\*/,'')]=parts[0].toLowerCase();
-  }
-  return m;
-}
 $('btnUpdCheck').onclick=async()=>{
-  $('updRelInfo').textContent='Checking GitHub Releases…';
-  $('btnUpdStageRel').disabled=true;
-  $('btnUpdInstallTools').style.display='none';
+  const el=$('updRelInfo');
+  el.textContent='Checking GitHub Releases…';
   try{
     const r=await fetch(GH_RELEASE_URL);
     if(!r.ok)throw new Error('HTTP '+r.status);
     const rel=await r.json();
     const assets={};
     (rel.assets||[]).forEach(a=>assets[a.name]=a);
-    const sumsAsset=assets['SHA256SUMS'];
-    const binAsset=assets['libre-nibbles-armv7-musl'];
-    if(!sumsAsset||!binAsset)throw new Error('Release missing libre-nibbles-armv7-musl or SHA256SUMS');
-    const sr=await fetch(sumsAsset.browser_download_url);
-    if(!sr.ok)throw new Error('SHA256SUMS HTTP '+sr.status);
-    const sums=parseSums(await sr.text());
-    const binSha=sums['libre-nibbles-armv7-musl'];
-    if(!binSha)throw new Error('SHA256SUMS missing libre-nibbles-armv7-musl');
-    const ver=String(rel.tag_name||'').replace(/^v/,'');
-    updRelease={ver,binAsset,binSha,sums,unsq:assets['unsquashfs-armv7-musl'],mksq:assets['mksquashfs-armv7-musl']};
-    $('updRelInfo').textContent=`Latest release: ${rel.tag_name} (sha256 ${binSha.slice(0,12)}…)`;
-    $('btnUpdStageRel').disabled=false;
-    if(updRelease.unsq&&updRelease.mksq&&sums['unsquashfs-armv7-musl']&&sums['mksquashfs-armv7-musl']){
-      $('btnUpdInstallTools').style.display='inline-block';
-    }
+    const tag=String(rel.tag_name||'');
+    const relUrl=String(rel.html_url||'');
+    const head=relUrl.startsWith('https://')?`<a href="${esc(relUrl)}" target="_blank" rel="noopener">${esc(tag)}</a>`:esc(tag);
+    const want=['libre-nibbles-armv7-musl','unsquashfs-armv7-musl','mksquashfs-armv7-musl','SHA256SUMS'];
+    const rows=want.filter(n=>assets[n]&&String(assets[n].browser_download_url||'').startsWith('https://')).map(n=>{
+      const a=assets[n],d=String(a.digest||''),sha=d.startsWith('sha256:')?d.slice(7):'';
+      const shaOk=/^[0-9a-fA-F]{64}$/.test(sha);
+      const shaHtml=shaOk?` · <span class="mono" title="${esc(sha)}">sha256 ${esc(sha.slice(0,12))}…</span> <button type="button" class="icon-del" onclick="copyTxt('${esc(sha)}')">Copy SHA</button>`:'';
+      return `<div style="margin-top:4px"><a href="${esc(a.browser_download_url)}" target="_blank" rel="noopener" class="mono">${esc(n)}</a> (${fmtBytes(a.size)})${shaHtml}</div>`;
+    });
+    const binA=assets['libre-nibbles-armv7-musl'];
+    if(binA&&!$('updBinSha').value.trim()&&String(binA.digest||'').startsWith('sha256:'))$('updBinSha').value=String(binA.digest).slice(7);
+    if(tag&&!$('updBinVer').value.trim())$('updBinVer').value=tag.replace(/^v/,'');
+    el.innerHTML=`<div>Latest release: <strong>${head}</strong></div>`+rows.join('')+
+      `<div style="margin-top:6px">GitHub release downloads block browser fetch (CORS). Download via the links above, then upload in <strong>Manual Binary Upload</strong> (below) or <strong>Upload SquashFS Tool</strong> (Step 3).</div>`;
   }catch(e){
-    updRelease=null;
-    $('updRelInfo').textContent=`Offline or unable to reach GitHub Releases (${e.message}). Use Manual Binary Upload below.`;
+    el.textContent=`Offline or unable to reach GitHub Releases (${e.message}). Use Manual Binary Upload below.`;
   }
 };
 async function postRaw(url,buf,hdrs){
@@ -889,25 +876,6 @@ async function postRaw(url,buf,hdrs){
   if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
   return j;
 }
-$('btnUpdStageRel').onclick=async()=>{
-  if(!updRelease)return;
-  $('btnUpdStageRel').disabled=true;
-  try{
-    $('updRelInfo').textContent='Downloading release binary…';
-    const r=await fetch(updRelease.binAsset.browser_download_url);
-    if(!r.ok)throw new Error('download HTTP '+r.status);
-    const buf=await r.arrayBuffer();
-    const got=await sha256Hex(buf);
-    if(got&&got!==updRelease.binSha)throw new Error('browser SHA-256 mismatch');
-    const note=got?'Browser & device SHA-256 verified':'Device verifying SHA-256 (WebCrypto unavailable over HTTP)';
-    $('updRelInfo').textContent=`Staging to SD (${note})…`;
-    await postRaw('/api/v1/update/stage',buf,{'X-Expected-Sha256':updRelease.binSha,'X-Target-Version':updRelease.ver});
-    toast('Staged '+updRelease.ver+' on SD');
-    $('updRelInfo').textContent=`Staged ${updRelease.ver} (${note}).`;
-    loadUpdateStatus();
-  }catch(e){toast('Stage failed: '+e.message);$('updRelInfo').textContent='Stage failed: '+e.message;}
-  finally{$('btnUpdStageRel').disabled=!updRelease;}
-};
 $('btnUpdUploadBin').onclick=async()=>{
   const f=$('updBinFile').files[0],sha=$('updBinSha').value.trim();
   if(!f||!sha){toast('Select binary file and enter SHA-256');return;}
@@ -946,21 +914,6 @@ $('btnUpdUploadTool').onclick=async()=>{
     await postRaw('/api/v1/update/tools',buf,{'X-Tool-Name':name,'X-Expected-Sha256':sha});
     toast(name+' installed on SD');loadUpdateStatus();
   }catch(e){toast('Tool upload failed: '+e.message);}
-};
-$('btnUpdInstallTools').onclick=async()=>{
-  if(!updRelease)return;
-  try{
-    for(const [name,asset,key] of [['unsquashfs',updRelease.unsq,'unsquashfs-armv7-musl'],['mksquashfs',updRelease.mksq,'mksquashfs-armv7-musl']]){
-      const r=await fetch(asset.browser_download_url);
-      if(!r.ok)throw new Error(name+' HTTP '+r.status);
-      const buf=await r.arrayBuffer();
-      const sha=updRelease.sums[key];
-      const got=await sha256Hex(buf);
-      if(got&&got!==sha)throw new Error(name+' SHA-256 mismatch');
-      await postRaw('/api/v1/update/tools',buf,{'X-Tool-Name':name,'X-Expected-Sha256':sha});
-    }
-    toast('SquashFS tools installed');loadUpdateStatus();
-  }catch(e){toast('Tool install failed: '+e.message);}
 };
 $('btnUpdPromote').onclick=async()=>{
   if(!$('updPromConfirm').checked)return;

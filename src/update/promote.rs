@@ -43,12 +43,17 @@ const TMP_STAGE_PATH: &str = "/tmp/libre-nibbles.stage";
 const TMP_RESTART_FLAG: &str = "/tmp/libre-nibbles.restart";
 const TMP_MTD4_PATH: &str = "/tmp/mtd4.new.bin";
 const TMP_EXTRACT_DIR: &str = "/tmp/libre-nibbles.mtd4check";
+const TMP_CUSFM_ROOT_DIR: &str = "/tmp/cusfm-root";
+const TMP_FLASH_SCRIPT_PATH: &str = "/tmp/flash-mtd4.sh";
+
+const UNSQUASHFS_MEM: &str = "16M";
+const MKSQUASHFS_MEM: &str = "8M";
+const EMBEDDED_FLASH_MTD4_SH: &str = include_str!("../../deploy/flash-mtd4.sh");
 
 const REPAIR_SCRIPT_DISABLED: &str = "repair.sh.disabled";
 const STAGED_BIN_NAME: &str = "libre-nibbles.new";
 const ACTIVE_BIN_NAME: &str = "libre-nibbles";
 const ACTIVE_SHA_NAME: &str = "libre-nibbles.sha256";
-const CUSFM_ROOT_DIR: &str = "cusfm-root";
 const STAGED_MTD4_NAME: &str = "mtd4.new.bin";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -872,6 +877,55 @@ pub(crate) async fn rollback_inner(
     Ok(())
 }
 
+fn expected_tool_version_prefix(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "unsquashfs" => Some("unsquashfs version"),
+        "mksquashfs" => Some("mksquashfs version"),
+        _ => None,
+    }
+}
+
+fn verify_tool_identity(tool_name: &str, output: &Output) -> Result<(), String> {
+    let prefix = expected_tool_version_prefix(tool_name)
+        .ok_or_else(|| format!("unknown tool name '{tool_name}'"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(format!(
+            "{tool_name} -version exited with {}: {detail}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let matches =
+        stdout.trim_start().starts_with(prefix) || stderr.trim_start().starts_with(prefix);
+    if !matches {
+        let sample = if !stdout.trim().is_empty() {
+            stdout.lines().next().unwrap_or("").trim()
+        } else {
+            stderr.lines().next().unwrap_or("").trim()
+        };
+        return Err(format!(
+            "unexpected {tool_name} -version output (expected prefix '{prefix}', got '{sample}')"
+        ));
+    }
+    Ok(())
+}
+
+fn probe_tool_identity(tool_name: &str, tool_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(tool_path);
+    cmd.arg("-version");
+    let out = run_command_with_timeout(&mut cmd, PROBE_TIMEOUT)
+        .map_err(|e| format!("{tool_name} -version probe failed: {e}"))?;
+    verify_tool_identity(tool_name, &out)
+}
+
 /// Uploads and verifies a static ARM32 `unsquashfs` or `mksquashfs` binary into `sd_tools_dir`.
 pub async fn stage_tool(
     mgr: &UpdateManager,
@@ -936,6 +990,23 @@ pub async fn stage_tool(
         let _ = fs::remove_file(&tool_path);
         return Err((400, format!("staged tool ELF check failed: {e}")));
     }
+
+    let tool_name_owned = tool_name.to_string();
+    let tool_path_probe = tool_path.clone();
+    let probe_res = tokio::task::spawn_blocking(move || {
+        probe_tool_identity(&tool_name_owned, &tool_path_probe)
+    })
+    .await
+    .map_err(|e| {
+        let _ = fs::remove_file(&tool_path);
+        sync_parent_dir(&paths.sd_tools_dir);
+        (500, format!("tool identity probe task panicked: {e}"))
+    })?;
+    if let Err(e) = probe_res {
+        let _ = fs::remove_file(&tool_path);
+        sync_parent_dir(&paths.sd_tools_dir);
+        return Err((400, format!("tool identity verification failed: {e}")));
+    }
     Ok(())
 }
 
@@ -944,6 +1015,7 @@ fn verify_mtd4_image_with_unsquashfs(
     unsquashfs_bin: Option<&Path>,
     expected_bin_sha: Option<&str>,
     expected_version: Option<&str>,
+    extract_dir: &Path,
 ) -> Result<Option<String>, String> {
     verify_squashfs_v4_xz_file(mtd4_path)?;
 
@@ -952,7 +1024,7 @@ fn verify_mtd4_image_with_unsquashfs(
     };
 
     let mut list_cmd = Command::new(unsquashfs);
-    list_cmd.args(["-l"]).arg(mtd4_path);
+    list_cmd.args(["-mem", UNSQUASHFS_MEM, "-l"]).arg(mtd4_path);
     let list_out = run_command_with_timeout(&mut list_cmd, UNSQUASHFS_TIMEOUT)
         .map_err(|e| format!("unsquashfs -l failed: {e}"))?;
     if !list_out.status.success() {
@@ -974,12 +1046,11 @@ fn verify_mtd4_image_with_unsquashfs(
         }
     }
 
-    let extract_dir = Path::new(TMP_EXTRACT_DIR);
     let _ = fs::remove_dir_all(extract_dir);
     let extract_res = (|| -> Result<Option<String>, String> {
         let mut ext_cmd = Command::new(unsquashfs);
         ext_cmd
-            .args(["-f", "-d"])
+            .args(["-mem", UNSQUASHFS_MEM, "-f", "-d"])
             .arg(extract_dir)
             .arg(mtd4_path)
             .arg("usr/bin/libre-nibbles");
@@ -1025,18 +1096,26 @@ fn verify_mtd4_image_with_unsquashfs(
     extract_res
 }
 
-fn find_flash_mtd4_script(paths: &UpdatePaths) -> Option<PathBuf> {
+fn resolve_flash_mtd4_script(paths: &UpdatePaths, fallback_path: &Path) -> Result<PathBuf, String> {
     let ext_script = paths.ext_dir.join("flash-mtd4.sh");
     if ext_script.is_file() {
-        return Some(ext_script);
+        return Ok(ext_script);
     }
     if let Some(fm_bin_dir) = paths.flash_bin.parent() {
         let fm_script = fm_bin_dir.join("flash-mtd4.sh");
         if fm_script.is_file() {
-            return Some(fm_script);
+            return Ok(fm_script);
         }
     }
-    None
+    warn!(
+        fallback = %fallback_path.display(),
+        "flash-mtd4.sh not found in /ext/etc/libre-nibbles or /fm/usr/bin; extracting embedded copy"
+    );
+    write_bytes_atomic(fallback_path, EMBEDDED_FLASH_MTD4_SH.as_bytes())
+        .map_err(|e| format!("failed writing embedded {}: {e}", fallback_path.display()))?;
+    fs::set_permissions(fallback_path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed chmod 0755 on {}: {e}", fallback_path.display()))?;
+    Ok(fallback_path.to_path_buf())
 }
 
 fn save_flash_status(paths: &UpdatePaths, status: &FlashStatus) -> Result<(), String> {
@@ -1057,12 +1136,8 @@ fn stage_ram_arm_and_launch_flash(
     expected_mtd4_sha: &str,
     target_version: Option<String>,
 ) -> Result<FlashStatus, (u16, String)> {
-    let script_path = find_flash_mtd4_script(paths).ok_or_else(|| {
-        (
-            500,
-            "flash-mtd4.sh not found in /ext/etc/libre-nibbles or /fm/usr/bin".to_string(),
-        )
-    })?;
+    let script_path =
+        resolve_flash_mtd4_script(paths, Path::new(TMP_FLASH_SCRIPT_PATH)).map_err(|e| (500, e))?;
 
     let ram_sha = copy_file_fsync_readback(staged_mtd4, tmp_mtd4)
         .map_err(|e| (503, format!("failed copying mtd4 image to RAM: {e}")))?;
@@ -1188,6 +1263,27 @@ pub async fn promote_on_device(
     confirm: bool,
     allow_short_soak: bool,
 ) -> Result<FlashStatus, (u16, String)> {
+    promote_on_device_inner(
+        mgr,
+        confirm,
+        allow_short_soak,
+        sysinfo::read_meminfo().2,
+        Path::new(TMP_CUSFM_ROOT_DIR),
+        Path::new(TMP_MTD4_PATH),
+        Path::new(TMP_EXTRACT_DIR),
+    )
+    .await
+}
+
+pub(crate) async fn promote_on_device_inner(
+    mgr: &UpdateManager,
+    confirm: bool,
+    allow_short_soak: bool,
+    mem_available_kb: u64,
+    cusfm_root_dir: &Path,
+    tmp_mtd4_path: &Path,
+    tmp_extract_dir: &Path,
+) -> Result<FlashStatus, (u16, String)> {
     let _guard = mgr.try_lock().ok_or_else(|| {
         (
             409,
@@ -1195,7 +1291,7 @@ pub async fn promote_on_device(
         )
     })?;
 
-    check_promote_preflight(mgr, confirm, allow_short_soak, sysinfo::read_meminfo().2).await?;
+    check_promote_preflight(mgr, confirm, allow_short_soak, mem_available_kb).await?;
 
     let paths = mgr.paths().clone();
     let unsquashfs = paths.sd_tools_dir.join("unsquashfs");
@@ -1223,6 +1319,9 @@ pub async fn promote_on_device(
         Some("unpacking backup mtd4_CUSFM.bin".to_string()),
     );
     let mgr_job = mgr.clone();
+    let cusfm_root = cusfm_root_dir.to_path_buf();
+    let tmp_mtd4 = tmp_mtd4_path.to_path_buf();
+    let extract_dir = tmp_extract_dir.to_path_buf();
 
     let res = tokio::task::spawn_blocking(move || -> Result<FlashStatus, (u16, String)> {
         let stock_mtd4 = PathBuf::from(&backup.dir).join("mtd4_CUSFM.bin");
@@ -1244,7 +1343,8 @@ pub async fn promote_on_device(
             ));
         }
 
-        let cusfm_root = paths.sd_staging.join(CUSFM_ROOT_DIR);
+        // Unpack into tmpfs (/tmp/cusfm-root) so POSIX symlinks and permissions survive;
+        // FAT32 (/mnt/s0) cannot store symlinks.
         let staged_mtd4 = paths.sd_staging.join(STAGED_MTD4_NAME);
         let _ = fs::remove_dir_all(&cusfm_root);
         let _ = fs::remove_file(&staged_mtd4);
@@ -1254,7 +1354,7 @@ pub async fn promote_on_device(
         let pack_res = (|| -> Result<String, String> {
             let mut unpack_cmd = Command::new(&unsquashfs);
             unpack_cmd
-                .args(["-f", "-d"])
+                .args(["-mem", UNSQUASHFS_MEM, "-f", "-d"])
                 .arg(&cusfm_root)
                 .arg(&stock_mtd4);
             let unpack_out = run_command_with_timeout(&mut unpack_cmd, UNSQUASHFS_TIMEOUT)?;
@@ -1303,7 +1403,7 @@ pub async fn promote_on_device(
                 "-processors",
                 "1",
                 "-mem",
-                "16M",
+                MKSQUASHFS_MEM,
             ]);
             let pack_out = run_command_with_timeout(&mut pack_cmd, MKSQUASHFS_TIMEOUT)?;
             if !pack_out.status.success() {
@@ -1317,7 +1417,8 @@ pub async fn promote_on_device(
             sha256_file(&staged_mtd4)
         })();
 
-        // Always clean unpacked tree to conserve SD space.
+        // Always free tmpfs unpacked tree on both success and error before verifying
+        // or copying mtd4.new.bin into /tmp RAM.
         let _ = fs::remove_dir_all(&cusfm_root);
 
         let mtd4_sha = match pack_res {
@@ -1338,6 +1439,7 @@ pub async fn promote_on_device(
             Some(&unsquashfs),
             Some(&active_sha),
             Some(&active_version),
+            &extract_dir,
         ) {
             let _ = fs::remove_file(&staged_mtd4);
             return Err((500, format!("repacked mtd4 verification failed: {e}")));
@@ -1351,7 +1453,7 @@ pub async fn promote_on_device(
         stage_ram_arm_and_launch_flash(
             &paths,
             &staged_mtd4,
-            Path::new(TMP_MTD4_PATH),
+            &tmp_mtd4,
             &mtd4_sha,
             Some(active_version),
         )
@@ -1455,13 +1557,17 @@ pub(crate) async fn promote_uploaded_mtd4_inner(
         } else {
             None
         };
-        let target_version =
-            verify_mtd4_image_with_unsquashfs(&staged_mtd4, unsquashfs_opt, None, None).map_err(
-                |e| {
-                    let _ = fs::remove_file(&staged_mtd4);
-                    (400, format!("uploaded mtd4 verification failed: {e}"))
-                },
-            )?;
+        let target_version = verify_mtd4_image_with_unsquashfs(
+            &staged_mtd4,
+            unsquashfs_opt,
+            None,
+            None,
+            Path::new(TMP_EXTRACT_DIR),
+        )
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged_mtd4);
+            (400, format!("uploaded mtd4 verification failed: {e}"))
+        })?;
 
         mgr_job.set_job(
             "promote_upload",
@@ -2215,6 +2321,284 @@ mod tests {
         assert!(
             logged.contains(&expected_sha),
             "flash-mtd4.sh should receive expected sha256 as 3rd arg, got: {logged:?}"
+        );
+    }
+
+    #[test]
+    fn verify_tool_identity_accepts_matching_and_rejects_mismatch() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mk_out = |code: i32, stdout: &[u8], stderr: &[u8]| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+
+        assert!(verify_tool_identity(
+            "unsquashfs",
+            &mk_out(0, b"unsquashfs version 4.7.5 (2026/03/01)\n", b"")
+        )
+        .is_ok());
+        assert!(verify_tool_identity(
+            "mksquashfs",
+            &mk_out(0, b"", b"mksquashfs version 4.7.5 (2026/03/01)\n")
+        )
+        .is_ok());
+
+        // Swapped tools must fail.
+        let err =
+            verify_tool_identity("unsquashfs", &mk_out(0, b"mksquashfs version 4.7.5\n", b""))
+                .unwrap_err();
+        assert!(err.contains("unsquashfs version"), "unexpected err: {err}");
+
+        let err =
+            verify_tool_identity("mksquashfs", &mk_out(0, b"unsquashfs version 4.7.5\n", b""))
+                .unwrap_err();
+        assert!(err.contains("mksquashfs version"), "unexpected err: {err}");
+
+        // Non-zero exit fails.
+        let err =
+            verify_tool_identity("unsquashfs", &mk_out(1, b"", b"FATAL ERROR: bad")).unwrap_err();
+        assert!(err.contains("exited with"), "unexpected err: {err}");
+
+        // Unknown tool fails.
+        assert!(verify_tool_identity("other", &mk_out(0, b"other version 1\n", b"")).is_err());
+    }
+
+    #[test]
+    fn resolve_flash_mtd4_script_prefers_disk_and_falls_back_to_embedded() {
+        let dir = TempDir::new("flash_script_resolve");
+        let (paths, _mgr) = make_fixture(&dir.path, true);
+        let fallback = dir.path.join("tmp_flash-mtd4.sh");
+
+        // Neither on-disk location exists -> extracts embedded copy with mode 0755.
+        let resolved = resolve_flash_mtd4_script(&paths, &fallback).unwrap();
+        assert_eq!(resolved, fallback);
+        assert_eq!(
+            fs::read_to_string(&fallback).unwrap(),
+            EMBEDDED_FLASH_MTD4_SH
+        );
+        let mode = fs::metadata(&fallback).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // /fm/usr/bin/flash-mtd4.sh wins over embedded fallback.
+        let fm_script = paths.flash_bin.parent().unwrap().join("flash-mtd4.sh");
+        write_file(&fm_script, b"#!/bin/sh\n# fm\n", 0o755);
+        assert_eq!(
+            resolve_flash_mtd4_script(&paths, &fallback).unwrap(),
+            fm_script
+        );
+
+        // /ext/etc/libre-nibbles/flash-mtd4.sh wins over /fm/usr/bin/flash-mtd4.sh.
+        let ext_script = paths.ext_dir.join("flash-mtd4.sh");
+        write_file(&ext_script, b"#!/bin/sh\n# ext\n", 0o755);
+        assert_eq!(
+            resolve_flash_mtd4_script(&paths, &fallback).unwrap(),
+            ext_script
+        );
+    }
+
+    #[tokio::test]
+    async fn promote_on_device_uses_mem_flags_and_cleans_cusfm_root() {
+        let dir = TempDir::new("promote_on_device");
+        let (paths, mgr) = make_fixture(&dir.path, true);
+        let cusfm_root = dir.path.join("tmp-cusfm-root");
+        let tmp_mtd4 = dir.path.join("tmp-mtd4.new.bin");
+        let extract_dir = dir.path.join("tmp-extract");
+        let cmd_log = dir.path.join("cmd.log");
+
+        {
+            let mut st = mgr.shared().state.write().await;
+            st.binary_source = "sd".to_string();
+            st.sd_fallback_active = false;
+            st.mcu_connected = true;
+            st.camera.rtsp_online = true;
+            st.fault_active = false;
+            st.firmware_version = "0.2.1".to_string();
+        }
+        let update_state = UpdateState {
+            soak_started_at_unix: Some(ntp::now_unix_secs().saturating_sub(MIN_SOAK_SECS + 60)),
+            ..UpdateState::default()
+        };
+        update_state.save_atomic(&paths.update_state).unwrap();
+
+        // Active SD binary (valid static ARM32 ELF header so verify_static_arm32_elf_file passes).
+        let active_bin = make_valid_arm32_elf(b"active-v021");
+        let active_sha = to_hex(&sha256_bytes(&active_bin));
+        write_file(&paths.sd_active_bin, &active_bin, 0o755);
+        write_file(
+            &paths.sd_active_sha,
+            format!("{active_sha}  libre-nibbles\n").as_bytes(),
+            0o644,
+        );
+
+        // Fake unsquashfs/mksquashfs that log argv and fail on repack for cleanup assertion.
+        let unsq = format!(
+            "#!/bin/sh\necho \"unsq $*\" >> \"{log}\"\nif [ \"$3\" = \"-l\" ]; then\n  echo \"usr/bin/sepcamera\"\n  echo \"usr/bin/libre-nibbles\"\n  echo \"system/modules\"\n  exit 0\nfi\ndest=\"$5\"\nif [ -f \"$dest\" ]; then exit 0; fi\nmkdir -p \"$dest/usr/bin\" \"$dest/system/modules\"\n: > \"$dest/usr/bin/sepcamera\"\n: > \"$dest/usr/bin/libre-nibbles\"\n",
+            log = cmd_log.display()
+        );
+        let mksq_fail = format!(
+            "#!/bin/sh\necho \"mksq $*\" >> \"{log}\"\necho \"simulated failure\" >&2\nexit 1\n",
+            log = cmd_log.display()
+        );
+        write_file(
+            &paths.sd_tools_dir.join("unsquashfs"),
+            unsq.as_bytes(),
+            0o755,
+        );
+        write_file(
+            &paths.sd_tools_dir.join("mksquashfs"),
+            mksq_fail.as_bytes(),
+            0o755,
+        );
+
+        let err = promote_on_device_inner(
+            &mgr,
+            true,
+            false,
+            32 * 1024,
+            &cusfm_root,
+            &tmp_mtd4,
+            &extract_dir,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 500);
+        assert!(
+            err.1.contains("simulated failure"),
+            "unexpected error: {}",
+            err.1
+        );
+        assert!(
+            !cusfm_root.exists(),
+            "cusfm_root must be removed on mksquashfs error"
+        );
+        assert!(
+            !paths.sd_staging.join("cusfm-root").exists(),
+            "must NOT unpack into FAT32 sd_staging/cusfm-root"
+        );
+        assert!(!paths.sd_staging.join(STAGED_MTD4_NAME).exists());
+
+        let logged = fs::read_to_string(&cmd_log).unwrap();
+        assert!(
+            logged.contains(&format!(
+                "unsq -mem {UNSQUASHFS_MEM} -f -d {}",
+                cusfm_root.display()
+            )),
+            "unpack unsquashfs missing -mem {UNSQUASHFS_MEM} or wrong dest: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("mksq {} ", cusfm_root.display()))
+                && logged.contains(&format!("-mem {MKSQUASHFS_MEM}")),
+            "mksquashfs missing -mem {MKSQUASHFS_MEM} or wrong src: {logged}"
+        );
+
+        // Also assert verify_mtd4_image_with_unsquashfs passes -mem 16M to both -l and extract.
+        let _ = fs::remove_file(&cmd_log);
+        let mut fake_img = vec![0u8; MTD4_MIN_BYTES];
+        fake_img[0..4].copy_from_slice(&0x7371_7368u32.to_le_bytes());
+        fake_img[12..16].copy_from_slice(&65_536u32.to_le_bytes());
+        fake_img[20..22].copy_from_slice(&4u16.to_le_bytes());
+        fake_img[24..26].copy_from_slice(&0x00c0u16.to_le_bytes());
+        fake_img[28..30].copy_from_slice(&4u16.to_le_bytes());
+        fake_img[30..32].copy_from_slice(&0u16.to_le_bytes());
+        let img_path = dir.path.join("verify.sqsh");
+        write_file(&img_path, &fake_img, 0o644);
+        let _ = verify_mtd4_image_with_unsquashfs(
+            &img_path,
+            Some(&paths.sd_tools_dir.join("unsquashfs")),
+            None,
+            None,
+            &extract_dir,
+        );
+        let verify_log = fs::read_to_string(&cmd_log).unwrap();
+        assert!(
+            verify_log.contains(&format!(
+                "unsq -mem {UNSQUASHFS_MEM} -l {}",
+                img_path.display()
+            )),
+            "verify -l missing -mem {UNSQUASHFS_MEM}: {verify_log}"
+        );
+        assert!(
+            verify_log.contains(&format!(
+                "unsq -mem {UNSQUASHFS_MEM} -f -d {}",
+                extract_dir.display()
+            )),
+            "verify extract missing -mem {UNSQUASHFS_MEM}: {verify_log}"
+        );
+        assert!(!extract_dir.exists(), "extract_dir must be cleaned up");
+    }
+
+    #[test]
+    fn real_squashfs_tools_preserve_symlinks_with_mem_caps() {
+        let has_tools = Command::new("unsquashfs")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+            && Command::new("mksquashfs")
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !has_tools {
+            return;
+        }
+
+        let dir = TempDir::new("real_sqsh_symlink");
+        let src = dir.path.join("src");
+        fs::create_dir_all(src.join("system/config/iqfile")).unwrap();
+        fs::write(
+            src.join("system/config/iqfile/imx307_iqfile.bin"),
+            b"iqdata",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "imx307_iqfile.bin",
+            src.join("system/config/iqfile/iqfile0.bin"),
+        )
+        .unwrap();
+
+        let img = dir.path.join("test.sqsh");
+        let pack = Command::new("mksquashfs")
+            .arg(&src)
+            .arg(&img)
+            .args([
+                "-comp",
+                "xz",
+                "-b",
+                "65536",
+                "-noappend",
+                "-all-root",
+                "-processors",
+                "1",
+                "-mem",
+                MKSQUASHFS_MEM,
+            ])
+            .output()
+            .unwrap();
+        assert!(pack.status.success(), "mksquashfs failed: {pack:?}");
+
+        let list = Command::new("unsquashfs")
+            .args(["-mem", UNSQUASHFS_MEM, "-l"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(list.status.success(), "unsquashfs -l failed: {list:?}");
+
+        let out_dir = dir.path.join("unpacked");
+        let unpack = Command::new("unsquashfs")
+            .args(["-mem", UNSQUASHFS_MEM, "-f", "-d"])
+            .arg(&out_dir)
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(unpack.status.success(), "unsquashfs failed: {unpack:?}");
+
+        let link = out_dir.join("system/config/iqfile/iqfile0.bin");
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink(), "symlink was not preserved");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("imx307_iqfile.bin")
         );
     }
 }
